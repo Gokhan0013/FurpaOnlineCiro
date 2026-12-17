@@ -17,6 +17,15 @@ public sealed class FurpaOptions
     public string WeatherCity { get; set; } = "Bursa";
     public double WeatherLat { get; set; } = 40.1826;
     public double WeatherLon { get; set; } = 29.0669;
+
+    // Asistan sesli konuşma (Azure AI Speech, kadın nöral ses). Anahtar boşsa tarayıcı sesi kullanılır.
+    public string SpeechKey { get; set; } = "";
+    public string SpeechRegion { get; set; } = "westeurope";
+    public string SpeechVoice { get; set; } = "tr-TR-EmelNeural";
+
+    // Asistan yapay zekâ beyni (Google Gemini API). Anahtar boşsa yerel kural tabanlı asistan kullanılır.
+    public string GeminiKey { get; set; } = "";
+    public string GeminiModel { get; set; } = "";   // boş = otomatik (anahtarın erişebildiği en uygun Gemini modeli)
 }
 
 public sealed record DailyRow(DateTime Day, string Market, int Count, double Amount);
@@ -29,7 +38,7 @@ public sealed record BranchRow(string MarketId, string Name, string City);
 /// payment_methods satırı. Sync Panel merkeze payments.payment_method olarak
 /// payment_methods.pavo_mediator değerini yazar (RemoteSqliteOutboundReader: COALESCE(pm.pavo_mediator, p.payment_method)).
 /// </summary>
-public sealed record PayMeta(int Mediator, int PavoType, string Name, string? Group);
+public sealed record PayMeta(int Mediator, int PavoType, string Name, string? Group, int Id = 0);
 
 public sealed record SaleRow(
     long Id, string Uuid, string MarketId, string? Kasa, string? Status,
@@ -66,13 +75,14 @@ public sealed record KpiDto(
     double YesterdayTotal, double YesterdaySameTime,
     int ActiveSales, int CancelCount, double CancelAmount,
     int ActiveRegisters, int TotalRegisters, int ActiveStores, int TotalStores,
-    double LastHourCiro, int LastHourFis);
+    double LastHourCiro, int LastHourFis,
+    double LastWeekTotal = 0, double LastWeekSameTime = 0, double MonthCiro = 0);
 
 public sealed record RegionDto(string Id, string Name, string Color, double Ciro, int Fis, int Stores, int ActiveStores, double LastHourCiro);
 
 public sealed record StoreDto(string Id, string Name, string Region, double Ciro, int Fis, double LastHourCiro, int LastHourFis, string? LastSaleAt, int Rank, int PrevRank, double[] Hourly);
 
-public sealed record SlotsDto(int Minutes, int NowSlot, List<string> RegionIds, double[][] Amount, int[] Count, double[] YesterdayCum, double[] ShareCurve);
+public sealed record SlotsDto(int Minutes, int NowSlot, List<string> RegionIds, double[][] Amount, int[] Count, double[] YesterdayCum, double[] ShareCurve, double[]? LastWeekCum = null);
 
 public sealed record PaymentGroupDto(string Key, string Name, double Amount, int Count, List<PaymentItemDto> Items);
 public sealed record PaymentItemDto(string Name, double Amount, int Count);

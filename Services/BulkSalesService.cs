@@ -22,7 +22,7 @@ public sealed class BulkSalesService(
     private readonly ConcurrentDictionary<string, (DateTime At, string Json)> _listCache = new();
     private readonly ConcurrentDictionary<string, (DateTime At, string Json)> _detailCache = new();
 
-    private (DateTime At, Dictionary<string, string> Branches, Dictionary<int, PayMeta> Pay, Dictionary<string, string> Employees)? _meta;
+    private (DateTime At, Dictionary<string, string> Branches, Dictionary<int, PayMeta> Pay, Dictionary<int, PayMeta> PayById, Dictionary<string, string> Employees)? _meta;
 
     private async Task<SqlConnection> OpenAsync(CancellationToken ct)
     {
@@ -115,7 +115,7 @@ ORDER BY r.total_price DESC, r.id DESC;";
 
                 // Kalem sayıları ve ana ödeme tipleri (400'erli paketlerle indeksli okuma)
                 var itemCounts = new Dictionary<string, (int Lines, double Qty)>(StringComparer.OrdinalIgnoreCase);
-                var payMap = new Dictionary<string, List<(int Code, double Amt)>>(StringComparer.OrdinalIgnoreCase);
+                var payMap = new Dictionary<string, List<(int? MethodId, int Code, double Amt)>>(StringComparer.OrdinalIgnoreCase);
 
                 foreach (var chunk in rawSales.Select(s => s.Uuid).Distinct().Chunk(350))
                 {
@@ -127,7 +127,7 @@ FROM sale_items WITH (NOLOCK)
 WHERE sale_uuid IN (SELECT value FROM STRING_SPLIT(@u, ',')) AND deleted_at IS NULL
 GROUP BY sale_uuid;
 
-SELECT sale_uuid, payment_method, amount
+SELECT sale_uuid, payment_method, amount, payment_method_id
 FROM payments WITH (NOLOCK)
 WHERE sale_uuid IN (SELECT value FROM STRING_SPLIT(@u, ',')) AND deleted_at IS NULL;";
 
@@ -141,7 +141,8 @@ WHERE sale_uuid IN (SELECT value FROM STRING_SPLIT(@u, ',')) AND deleted_at IS N
                     {
                         var u = sr.GetString(0);
                         if (!payMap.TryGetValue(u, out var pl)) payMap[u] = pl = [];
-                        pl.Add((ParseCode(sr.IsDBNull(1) ? null : sr.GetString(1)), sr.IsDBNull(2) ? 0 : sr.GetDouble(2)));
+                        int? mid = sr.IsDBNull(3) ? null : Convert.ToInt32(sr.GetValue(3));
+                        pl.Add((mid, ParseCode(sr.IsDBNull(1) ? null : sr.GetString(1)), sr.IsDBNull(2) ? 0 : sr.GetDouble(2)));
                     }
                 }
 
@@ -192,12 +193,12 @@ SELECT cari_kod, unvan, vergi_tc_no FROM cari WITH (NOLOCK) WHERE cari_kod IN (S
                     if (payMap.TryGetValue(s.Uuid, out var plist) && plist.Count > 0)
                     {
                         var top = plist.OrderByDescending(x => x.Amt).First();
-                        var grp = GroupOf(meta.Pay, top.Code);
+                        var grp = GroupOf(meta.Pay, meta.PayById, top.MethodId, top.Code);
                         mKey = grp.Key;
-                        mName = plist.Count > 1 ? $"{ItemName(meta.Pay, top.Code)} (+{plist.Count - 1})" : ItemName(meta.Pay, top.Code);
-                        foreach (var (code, amt) in plist)
+                        mName = plist.Count > 1 ? $"{ItemName(meta.Pay, meta.PayById, top.MethodId, top.Code)} (+{plist.Count - 1})" : ItemName(meta.Pay, meta.PayById, top.MethodId, top.Code);
+                        foreach (var (mid, code, amt) in plist)
                         {
-                            var g = GroupOf(meta.Pay, code);
+                            var g = GroupOf(meta.Pay, meta.PayById, mid, code);
                             payGroupTotals.TryGetValue(g.Key, out var cur);
                             payGroupTotals[g.Key] = (g.Name, cur.Amount + amt, cur.Count + 1);
                         }
@@ -299,6 +300,290 @@ SELECT cari_kod, unvan, vergi_tc_no FROM cari WITH (NOLOCK) WHERE cari_kod IN (S
         finally { _gate.Release(); }
     }
 
+    public async Task<string> GetStoreReceiptsJsonAsync(string marketId, DateTime from, DateTime to, string? search, string? payFilter, CancellationToken ct)
+    {
+        marketId = marketId.Trim();
+        var isAll = string.Equals(marketId, "all", StringComparison.OrdinalIgnoreCase);
+        var meta = await GetMetaAsync(ct);
+        var excluded = new HashSet<string>(options.CurrentValue.ExcludedMarkets.Select(x => x.Trim()), StringComparer.OrdinalIgnoreCase);
+        var q = string.IsNullOrWhiteSpace(search) ? null : $"%{search.Trim()}%";
+        var payExact = string.IsNullOrWhiteSpace(payFilter) || payFilter.Equals("all", StringComparison.OrdinalIgnoreCase) ? null : payFilter.Trim();
+
+        const string sql = @"
+SET NOCOUNT ON;
+SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+
+DECLARE @start bigint, @end bigint;
+SELECT @start = MIN(id), @end = MAX(id)
+FROM dbo.received_sales WITH (NOLOCK)
+WHERE received_at >= @day AND received_at < @next;
+
+IF @start IS NOT NULL AND @end IS NOT NULL
+BEGIN
+    ;WITH Base AS (
+        SELECT
+            su.id,
+            su.uuid,
+            su.market_id,
+            ISNULL(S.name, '') AS SubeAdi,
+            su.kasano,
+            su.receipt_number,
+            su.InvoiceNo,
+            su.resmi_belge,
+            COALESCE(NULLIF(LTRIM(RTRIM(su.customer)), ''), NULLIF(LTRIM(RTRIM(su.carikod)), ''), '') AS Cari,
+            su.initiated_by,
+            ISNULL(su.total_price, 0) AS total_price,
+            ISNULL(CAST(su.is_refund AS int), 0) AS is_refund,
+            su.created_at,
+            su.SaleInquieryLink,
+            o.id AS pay_row_id,
+            ISNULL(o.amount, 0) AS pay_amount,
+            o.cek_no,
+            o.payment_method,
+            mt.pavo_type,
+            COALESCE(
+                NULLIF(LTRIM(RTRIM(kk.acquirer_name)), ''),
+                mt.name,
+                CASE WHEN o.payment_method = '14' THEN N'Online Sipariş' END,
+                o.payment_method
+            ) AS OdemeYontemi
+        FROM dbo.received_sales su WITH (NOLOCK)
+        INNER JOIN dbo.payments o WITH (NOLOCK)
+            ON o.sale_uuid = su.uuid
+           AND o.deleted_at IS NULL
+        OUTER APPLY (
+            SELECT TOP 1 pm.name, pm.pavo_mediator, pm.pavo_type
+            FROM dbo.payment_methods pm WITH (NOLOCK)
+            WHERE (o.payment_method_id IS NOT NULL AND pm.id = o.payment_method_id)
+               OR (o.payment_method_id IS NULL AND pm.pavo_mediator = TRY_CAST(o.payment_method AS int))
+            ORDER BY pm.sirano, pm.id
+        ) mt
+        OUTER APPLY (
+            SELECT TOP 1 k.acquirer_name
+            FROM dbo.kredikart_datas k WITH (NOLOCK)
+            WHERE k.sale_uuid = su.uuid
+              AND (
+                    k.payment_id = o.id
+                    OR (k.payment_id IS NULL AND ABS(ISNULL(k.payment_amount, 0) - ISNULL(o.amount, 0)) < 0.05)
+                  )
+            ORDER BY CASE WHEN k.payment_id = o.id THEN 0 ELSE 1 END, k.id
+        ) kk
+        LEFT JOIN dbo.branches S WITH (NOLOCK)
+            ON S.market_id = su.market_id
+           AND S.deleted_at IS NULL
+        WHERE su.id BETWEEN @start AND @end
+          AND su.received_at >= @day AND su.received_at < @next
+          AND (@m IS NULL OR su.market_id = @m)
+          AND su.deleted_at IS NULL
+          AND su.status = '4'
+          AND (@q IS NULL OR su.receipt_number LIKE @q OR su.InvoiceNo LIKE @q OR su.kasano LIKE @q OR su.customer LIKE @q OR su.carikod LIKE @q)
+    )
+    SELECT OdemeYontemi, COUNT(DISTINCT uuid) AS Cnt
+    FROM Base
+    GROUP BY OdemeYontemi
+    ORDER BY Cnt DESC;
+
+    SELECT TOP 3000
+        su.id,
+        su.uuid,
+        su.market_id,
+        ISNULL(S.name, '') AS SubeAdi,
+        su.kasano,
+        su.receipt_number,
+        su.InvoiceNo,
+        su.resmi_belge,
+        COALESCE(NULLIF(LTRIM(RTRIM(su.customer)), ''), NULLIF(LTRIM(RTRIM(su.carikod)), ''), '') AS Cari,
+        su.initiated_by,
+        ISNULL(su.total_price, 0) AS total_price,
+        ISNULL(CAST(su.is_refund AS int), 0) AS is_refund,
+        su.created_at,
+        su.SaleInquieryLink,
+        ISNULL(o.amount, 0) AS pay_amount,
+        o.cek_no,
+        o.payment_method,
+        mt.pavo_type,
+        COALESCE(
+            NULLIF(LTRIM(RTRIM(kk.acquirer_name)), ''),
+            mt.name,
+            CASE WHEN o.payment_method = '14' THEN N'Online Sipariş' END,
+            o.payment_method
+        ) AS OdemeYontemi
+    FROM dbo.received_sales su WITH (NOLOCK)
+    INNER JOIN dbo.payments o WITH (NOLOCK)
+        ON o.sale_uuid = su.uuid
+       AND o.deleted_at IS NULL
+    OUTER APPLY (
+        SELECT TOP 1 pm.name, pm.pavo_mediator, pm.pavo_type
+        FROM dbo.payment_methods pm WITH (NOLOCK)
+        WHERE (o.payment_method_id IS NOT NULL AND pm.id = o.payment_method_id)
+           OR (o.payment_method_id IS NULL AND pm.pavo_mediator = TRY_CAST(o.payment_method AS int))
+        ORDER BY pm.sirano, pm.id
+    ) mt
+    OUTER APPLY (
+        SELECT TOP 1 k.acquirer_name
+        FROM dbo.kredikart_datas k WITH (NOLOCK)
+        WHERE k.sale_uuid = su.uuid
+          AND (
+                k.payment_id = o.id
+                OR (k.payment_id IS NULL AND ABS(ISNULL(k.payment_amount, 0) - ISNULL(o.amount, 0)) < 0.05)
+              )
+        ORDER BY CASE WHEN k.payment_id = o.id THEN 0 ELSE 1 END, k.id
+    ) kk
+    LEFT JOIN dbo.branches S WITH (NOLOCK)
+        ON S.market_id = su.market_id
+       AND S.deleted_at IS NULL
+    WHERE su.id BETWEEN @start AND @end
+      AND su.received_at >= @day AND su.received_at < @next
+      AND (@m IS NULL OR su.market_id = @m)
+      AND su.deleted_at IS NULL
+      AND su.status = '4'
+      AND (@q IS NULL OR su.receipt_number LIKE @q OR su.InvoiceNo LIKE @q OR su.kasano LIKE @q OR su.customer LIKE @q OR su.carikod LIKE @q)
+      AND (@pay IS NULL OR COALESCE(NULLIF(LTRIM(RTRIM(kk.acquirer_name)), ''), mt.name, CASE WHEN o.payment_method = '14' THEN N'Online Sipariş' END, o.payment_method) = @pay)
+    ORDER BY su.id DESC, o.id ASC;
+END";
+
+        var paySummary = new List<(string Name, int Count)>();
+        var byUuid = new Dictionary<string, (
+            long Id, string Uuid, string Market, string Store, string? Kasa, string? ReceiptNo,
+            string? InvoiceNo, string? DocType, string Cari, string? By, double Amount,
+            bool IsRefund, DateTime At, string? InquiryLink,
+            List<(string Name, string GroupKey, double Amt, string? CekNo)> Pays)>(StringComparer.OrdinalIgnoreCase);
+        var order = new List<string>();
+
+        await using var c = await OpenAsync(ct);
+        await using (var cmd = new SqlCommand(sql, c) { CommandTimeout = 90 })
+        {
+            cmd.Parameters.Add("@day", SqlDbType.DateTime2).Value = from.Date;
+            cmd.Parameters.Add("@next", SqlDbType.DateTime2).Value = to.Date.AddDays(1);
+            cmd.Parameters.Add("@m", SqlDbType.NVarChar, 32).Value = isAll ? DBNull.Value : marketId;
+            cmd.Parameters.Add("@q", SqlDbType.NVarChar, 100).Value = (object?)q ?? DBNull.Value;
+            cmd.Parameters.Add("@pay", SqlDbType.NVarChar, 100).Value = (object?)payExact ?? DBNull.Value;
+
+            await using var r = await cmd.ExecuteReaderAsync(ct);
+            // 1. sonuç: tüm günün ödeme tipi özeti
+            while (await r.ReadAsync(ct))
+            {
+                var nm = r.IsDBNull(0) ? "Diğer" : r.GetString(0).Trim();
+                if (string.IsNullOrWhiteSpace(nm)) nm = "Diğer";
+                paySummary.Add((nm, r.GetInt32(1)));
+            }
+            if (await r.NextResultAsync(ct))
+            {
+                while (await r.ReadAsync(ct))
+                {
+                    var market = r.GetString(2).Trim();
+                    if (isAll && excluded.Contains(market)) continue;
+                    var uuid = r.GetString(1);
+                    if (!byUuid.TryGetValue(uuid, out var rec))
+                    {
+                        var dbStore = r.IsDBNull(3) ? "" : r.GetString(3).Trim();
+                        rec = (
+                            Convert.ToInt64(r.GetValue(0)),
+                            uuid,
+                            market,
+                            !string.IsNullOrWhiteSpace(dbStore) ? dbStore : StoreName(meta.Branches, market),
+                            r.IsDBNull(4) ? null : r.GetString(4).Trim(),
+                            r.IsDBNull(5) ? null : r.GetString(5).Trim(),
+                            r.IsDBNull(6) ? null : r.GetString(6).Trim(),
+                            r.IsDBNull(7) ? null : r.GetString(7).Trim(),
+                            r.IsDBNull(8) ? "" : r.GetString(8).Trim(),
+                            r.IsDBNull(9) ? null : r.GetString(9).Trim(),
+                            r.GetDouble(10),
+                            r.GetInt32(11) != 0,
+                            r.GetDateTime(12),
+                            r.IsDBNull(13) ? null : r.GetString(13).Trim(),
+                            []
+                        );
+                        byUuid[uuid] = rec;
+                        order.Add(uuid);
+                    }
+
+                    var payAmt = r.GetDouble(14);
+                    var cekNo = r.IsDBNull(15) ? null : r.GetString(15).Trim();
+                    var rawMethod = r.IsDBNull(16) ? null : r.GetString(16).Trim();
+                    int? pavoType = r.IsDBNull(17) ? null : Convert.ToInt32(r.GetValue(17));
+                    var methodName = r.IsDBNull(18) ? "Diğer" : r.GetString(18).Trim();
+                    if (string.IsNullOrWhiteSpace(methodName)) methodName = "Diğer";
+
+                    var groupKey = pavoType switch
+                    {
+                        1 => "nakit",
+                        2 => "kart",
+                        3 or 13 => "yemek",
+                        22 => "online",
+                        0 => "furpa",
+                        _ => rawMethod == "0" ? "furpa" : rawMethod == "14" ? "online" : "diger"
+                    };
+
+                    rec.Pays.Add((methodName, groupKey, payAmt, string.IsNullOrWhiteSpace(cekNo) ? null : cekNo));
+                }
+            }
+        }
+
+        // Cari / Müşteri ünvanlarını Furpa (CariDat_Cari_Tanimlari) -> Mikro (CARI_HESAPLAR) sırasıyla çöz
+        var custCodes = byUuid.Values
+            .Select(x => x.Cari)
+            .Where(x => !string.IsNullOrWhiteSpace(x))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var custNames = custCodes.Count > 0
+            ? await ResolveCustomerNamesAsync(custCodes, ct)
+            : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        var list = order.Select(u =>
+        {
+            var s = byUuid[u];
+            string? cashier = null;
+            if (!string.IsNullOrWhiteSpace(s.By))
+                cashier = meta.Employees.TryGetValue(s.By, out var en) ? $"{en} ({s.By})" : s.By;
+
+            var cariLabel = string.IsNullOrWhiteSpace(s.Cari)
+                ? ""
+                : (custNames.TryGetValue(s.Cari, out var cn) && !string.IsNullOrWhiteSpace(cn) ? $"{cn} ({s.Cari})" : s.Cari);
+
+            var top = s.Pays.OrderByDescending(p => p.Amt).FirstOrDefault();
+            var payGroup = top.GroupKey ?? "diger";
+            var payName = s.Pays.Count > 1
+                ? $"{top.Name} (+{s.Pays.Count - 1})"
+                : (top.Name ?? "—");
+            var payNames = s.Pays.Select(p => p.Name).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var cekNo = s.Pays.Select(p => p.CekNo).FirstOrDefault(x => !string.IsNullOrWhiteSpace(x));
+
+            return new
+            {
+                id = s.Id,
+                uuid = s.Uuid,
+                market = s.Market,
+                store = s.Store,
+                kasa = s.Kasa,
+                receiptNo = string.IsNullOrWhiteSpace(s.ReceiptNo) ? $"#{s.Id}" : s.ReceiptNo,
+                invoiceNo = s.InvoiceNo,
+                docType = s.DocType,
+                cari = cariLabel,
+                cekNo,
+                inquiryLink = string.IsNullOrWhiteSpace(s.InquiryLink) ? null : s.InquiryLink,
+                cashier,
+                payGroup,
+                payName,
+                payNames,
+                amount = R(s.Amount),
+                isRefund = s.IsRefund,
+                at = Iso(s.At)
+            };
+        }).ToList();
+
+        return JsonSerializer.Serialize(new
+        {
+            market = isAll ? "all" : marketId,
+            store = isAll ? "Tüm Şubeler" : StoreName(meta.Branches, marketId),
+            from = from.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+            to = to.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+            count = list.Count,
+            paySummary = paySummary.Select(x => new { name = x.Name, count = x.Count }),
+            receipts = list
+        });
+    }
+
     public async Task<string?> GetDetailJsonAsync(string uuid, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(uuid)) return null;
@@ -315,7 +600,7 @@ SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 SELECT TOP 1 r.id, r.uuid, r.market_id, r.kasano, r.receipt_number, r.InvoiceNo, r.resmi_belge,
        r.initiated_by, r.customer, r.carikod,
        ISNULL(r.original_price, r.total_price), ISNULL(r.discount, 0), ISNULL(r.item_discounts_total, 0),
-       r.total_price, r.created_at, r.received_at
+       r.total_price, r.created_at, r.received_at, r.SaleInquieryLink
 FROM received_sales r WITH (NOLOCK)
 WHERE r.uuid = @u;
 
@@ -326,7 +611,7 @@ FROM sale_items WITH (NOLOCK)
 WHERE sale_uuid = @u AND deleted_at IS NULL
 ORDER BY id;
 
-SELECT id, payment_method, ISNULL(amount, 0), cek_no, created_at
+SELECT id, payment_method, ISNULL(amount, 0), cek_no, created_at, payment_method_id
 FROM payments WITH (NOLOCK)
 WHERE sale_uuid = @u AND deleted_at IS NULL
 ORDER BY id;
@@ -358,6 +643,7 @@ ORDER BY id;";
         double total = r.GetDouble(13);
         DateTime createdAt = r.GetDateTime(14);
         DateTime receivedAt = r.GetDateTime(15);
+        string? inquiryLink = r.IsDBNull(16) ? null : r.GetString(16).Trim();
 
         await r.NextResultAsync(ct);
         var items = new List<object>();
@@ -387,11 +673,12 @@ ORDER BY id;";
         }
 
         await r.NextResultAsync(ct);
-        var rawPays = new List<(int Id, int Code, double Amount, string? CheckNo, DateTime? At)>();
+        var rawPays = new List<(int Id, int? MethodId, int Code, double Amount, string? CheckNo, DateTime? At)>();
         while (await r.ReadAsync(ct))
         {
             rawPays.Add((
                 r.GetInt32(0),
+                r.IsDBNull(5) ? null : Convert.ToInt32(r.GetValue(5)),
                 ParseCode(r.IsDBNull(1) ? null : r.GetString(1)),
                 r.GetDouble(2),
                 r.IsDBNull(3) ? null : r.GetString(3).Trim(),
@@ -418,7 +705,7 @@ ORDER BY id;";
         var usedKk = new HashSet<int>();
         var payments = rawPays.Select(p =>
         {
-            var grp = GroupOf(meta.Pay, p.Code);
+            var grp = GroupOf(meta.Pay, meta.PayById, p.MethodId, p.Code);
             int idx = -1;
             for (int i = 0; i < kkList.Count; i++)
             {
@@ -432,10 +719,10 @@ ORDER BY id;";
             {
                 groupKey = grp.Key,
                 groupName = grp.Name,
-                methodName = ItemName(meta.Pay, p.Code),
+                methodName = ItemName(meta.Pay, meta.PayById, p.MethodId, p.Code),
                 amount = R(p.Amount),
                 checkNo = string.IsNullOrWhiteSpace(p.CheckNo) ? null : p.CheckNo,
-                cardNo = string.IsNullOrWhiteSpace(kk.Card) ? null : kk.Card,
+                cardNo = MaskCard(kk.Card),
                 acquirer = string.IsNullOrWhiteSpace(kk.Acq) ? null : kk.Acq,
                 authCode = string.IsNullOrWhiteSpace(kk.Auth) ? null : kk.Auth,
                 batchNo = string.IsNullOrWhiteSpace(kk.Batch) ? null : kk.Batch
@@ -452,10 +739,15 @@ ORDER BY id;";
         {
             try
             {
-                await using var cc1 = new SqlCommand(
-                    "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED; SELECT TOP 1 name FROM customers WITH (NOLOCK) WHERE tax_no = @k AND deleted_at IS NULL;", c) { CommandTimeout = 10 };
-                cc1.Parameters.Add("@k", SqlDbType.NVarChar, 64).Value = lookupCust;
-                var nm = await cc1.ExecuteScalarAsync(ct) as string;
+                var map = await ResolveCustomerNamesAsync([lookupCust], ct);
+                map.TryGetValue(lookupCust, out var nm);
+                if (string.IsNullOrWhiteSpace(nm))
+                {
+                    await using var cc1 = new SqlCommand(
+                        "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED; SELECT TOP 1 name FROM customers WITH (NOLOCK) WHERE tax_no = @k AND deleted_at IS NULL;", c) { CommandTimeout = 10 };
+                    cc1.Parameters.Add("@k", SqlDbType.NVarChar, 64).Value = lookupCust;
+                    nm = await cc1.ExecuteScalarAsync(ct) as string;
+                }
                 if (string.IsNullOrWhiteSpace(nm))
                 {
                     await using var cc2 = new SqlCommand(
@@ -489,6 +781,7 @@ ORDER BY id;";
             receiptNo,
             invoiceNo,
             docType,
+            inquiryLink = string.IsNullOrWhiteSpace(inquiryLink) ? null : inquiryLink,
             cashier,
             customer = custTitle,
             cariKod,
@@ -508,20 +801,45 @@ ORDER BY id;";
         return json;
     }
 
-    private async Task<(Dictionary<string, string> Branches, Dictionary<int, PayMeta> Pay, Dictionary<string, string> Employees)> GetMetaAsync(CancellationToken ct)
+    private async Task<(Dictionary<string, string> Branches, Dictionary<int, PayMeta> Pay, Dictionary<int, PayMeta> PayById, Dictionary<string, string> Employees)> GetMetaAsync(CancellationToken ct)
     {
         await _metaGate.WaitAsync(ct);
         try
         {
             if (_meta is { } m && DateTime.UtcNow - m.At < TimeSpan.FromMinutes(10))
-                return (m.Branches, m.Pay, m.Employees);
+                return (m.Branches, m.Pay, m.PayById, m.Employees);
 
             var bList = await shop.GetBranchesAsync(ct);
             var pList = await shop.GetPaymentMethodsAsync(ct);
             var branches = bList.GroupBy(b => b.MarketId).ToDictionary(g => g.Key, g => g.First().Name, StringComparer.OrdinalIgnoreCase);
             var pay = pList.GroupBy(p => p.Mediator).ToDictionary(g => g.Key, g => g.First());
+            var payById = pList.Where(p => p.Id > 0).GroupBy(p => p.Id).ToDictionary(g => g.Key, g => g.First());
 
             var emps = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            // 1) Öncelik: Furpa.dbo.KASIYER_TANIMLARI (KasiyerKodu)
+            var furpaCs = options.CurrentValue.FurpaConnection;
+            if (!string.IsNullOrWhiteSpace(furpaCs) && !furpaCs.Contains("SUNUCU"))
+            {
+                try
+                {
+                    await using var fc = new SqlConnection(furpaCs);
+                    await fc.OpenAsync(ct);
+                    await using var fcmd = new SqlCommand(
+                        "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED; SELECT KasiyerKodu, ISNULL(KasiyerAdi,''), ISNULL(KasiyerSoyadi,'') FROM dbo.KASIYER_TANIMLARI WITH (NOLOCK) WHERE KasiyerKodu IS NOT NULL", fc) { CommandTimeout = 20 };
+                    await using var fr = await fcmd.ExecuteReaderAsync(ct);
+                    while (await fr.ReadAsync(ct))
+                    {
+                        var code = fr.GetString(0).Trim();
+                        var full = $"{fr.GetString(1).Trim()} {fr.GetString(2).Trim()}".Trim();
+                        if (!string.IsNullOrEmpty(code) && !string.IsNullOrEmpty(full)) emps[code] = full;
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    log.LogWarning(ex, "Furpa KASIYER_TANIMLARI okunamadı");
+                }
+            }
+            // 2) Yedek: SHOPIGO.dbo.employees
             try
             {
                 await using var c = await OpenAsync(ct);
@@ -531,7 +849,7 @@ ORDER BY id;";
                 {
                     var code = r.GetString(0).Trim();
                     var full = $"{r.GetString(1).Trim()} {r.GetString(2).Trim()}".Trim();
-                    if (!string.IsNullOrEmpty(code) && !string.IsNullOrEmpty(full)) emps[code] = full;
+                    if (!string.IsNullOrEmpty(code) && !string.IsNullOrEmpty(full) && !emps.ContainsKey(code)) emps[code] = full;
                 }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -539,16 +857,99 @@ ORDER BY id;";
                 log.LogWarning(ex, "Kasiyer tanımları okunamadı");
             }
 
-            _meta = (DateTime.UtcNow, branches, pay, emps);
-            return (branches, pay, emps);
+            _meta = (DateTime.UtcNow, branches, pay, payById, emps);
+            return (branches, pay, payById, emps);
         }
         finally { _metaGate.Release(); }
     }
 
-    private static (string Key, string Name) GroupOf(Dictionary<int, PayMeta> pay, int code)
+    private async Task<Dictionary<string, string>> ResolveCustomerNamesAsync(IEnumerable<string> rawCodes, CancellationToken ct)
     {
-        if (code == 0) return ("furpa", "Furpa Kart");
-        if (!pay.TryGetValue(code, out var m)) return ("diger", "Diğer");
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var codes = rawCodes.Where(x => !string.IsNullOrWhiteSpace(x)).Select(x => x.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (codes.Count == 0) return result;
+
+        var o = options.CurrentValue;
+
+        // 1) Furpa.dbo.CariDat_Cari_Tanimlari (Musteri_Kart_No)
+        if (!string.IsNullOrWhiteSpace(o.FurpaConnection) && !o.FurpaConnection.Contains("SUNUCU"))
+        {
+            try
+            {
+                await using var fc = new SqlConnection(o.FurpaConnection);
+                await fc.OpenAsync(ct);
+                foreach (var chunk in codes.Chunk(300))
+                {
+                    const string fSql = @"
+SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+SELECT Musteri_Kart_No, ISNULL(Adi,''), ISNULL(Soyadi,'')
+FROM dbo.CariDat_Cari_Tanimlari WITH (NOLOCK)
+WHERE Musteri_Kart_No IN (SELECT value FROM STRING_SPLIT(@c, ','));";
+                    await using var cmd = new SqlCommand(fSql, fc) { CommandTimeout = 20 };
+                    cmd.Parameters.Add("@c", SqlDbType.NVarChar, -1).Value = string.Join(',', chunk);
+                    await using var r = await cmd.ExecuteReaderAsync(ct);
+                    while (await r.ReadAsync(ct))
+                    {
+                        if (r.IsDBNull(0)) continue;
+                        var k = r.GetString(0).Trim();
+                        var full = $"{r.GetString(1).Trim()} {r.GetString(2).Trim()}".Trim();
+                        if (!string.IsNullOrEmpty(k) && !string.IsNullOrEmpty(full)) result[k] = full;
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                log.LogWarning(ex, "Furpa CariDat_Cari_Tanimlari okunamadı");
+            }
+        }
+
+        // 2) Bulunamayanlar için MikroDesktop_FURPA_2024.dbo.CARI_HESAPLAR (cari_kod -> cari_unvan1)
+        var missing = codes.Where(k => !result.ContainsKey(k)).ToList();
+        if (missing.Count > 0 && !string.IsNullOrWhiteSpace(o.MikroConnection) && !o.MikroConnection.Contains("SUNUCU"))
+        {
+            try
+            {
+                await using var mc = new SqlConnection(o.MikroConnection);
+                await mc.OpenAsync(ct);
+                foreach (var chunk in missing.Chunk(300))
+                {
+                    const string mSql = @"
+SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+SELECT cari_kod, ISNULL(cari_unvan1,'')
+FROM dbo.CARI_HESAPLAR WITH (NOLOCK)
+WHERE cari_kod IN (SELECT value FROM STRING_SPLIT(@c, ','));";
+                    await using var cmd = new SqlCommand(mSql, mc) { CommandTimeout = 20 };
+                    cmd.Parameters.Add("@c", SqlDbType.NVarChar, -1).Value = string.Join(',', chunk);
+                    await using var r = await cmd.ExecuteReaderAsync(ct);
+                    while (await r.ReadAsync(ct))
+                    {
+                        if (r.IsDBNull(0)) continue;
+                        var k = r.GetString(0).Trim();
+                        var unvan = r.GetString(1).Trim();
+                        if (!string.IsNullOrEmpty(k) && !string.IsNullOrEmpty(unvan)) result[k] = unvan;
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                log.LogWarning(ex, "Mikro CARI_HESAPLAR okunamadı");
+            }
+        }
+
+        return result;
+    }
+
+    private static PayMeta? ResolvePay(Dictionary<int, PayMeta> pay, Dictionary<int, PayMeta> payById, int? methodId, int code)
+    {
+        if (methodId.HasValue && payById.TryGetValue(methodId.Value, out var byId)) return byId;
+        if (pay.TryGetValue(code, out var byMed)) return byMed;
+        return null;
+    }
+
+    private static (string Key, string Name) GroupOf(Dictionary<int, PayMeta> pay, Dictionary<int, PayMeta> payById, int? methodId, int code)
+    {
+        var m = ResolvePay(pay, payById, methodId, code);
+        if (m is null) return code == 0 ? ("furpa", "Furpa Kart") : ("diger", "Diğer");
         return m.PavoType switch
         {
             1 => ("nakit", "Nakit"),
@@ -560,11 +961,13 @@ ORDER BY id;";
         };
     }
 
-    private static string ItemName(Dictionary<int, PayMeta> pay, int code)
+    private static string ItemName(Dictionary<int, PayMeta> pay, Dictionary<int, PayMeta> payById, int? methodId, int code)
     {
+        var m = ResolvePay(pay, payById, methodId, code);
+        if (m is not null) return m.Name;
         if (code == 0) return "Furpa Kart";
         if (code == 14) return "Online Sipariş";
-        return pay.TryGetValue(code, out var m) ? m.Name : $"Kod {code}";
+        return $"Kod {code}";
     }
 
     private static string StoreName(Dictionary<string, string> branches, string id)
@@ -572,5 +975,15 @@ ORDER BY id;";
 
     private static int ParseCode(string? s) => int.TryParse(s?.Trim(), out var v) ? v : -1;
     private static double R(double v) => Math.Round(v, 2);
+
+    private static string? MaskCard(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var s = raw.Trim();
+        var digits = new string(s.Where(char.IsDigit).ToArray());
+        if (digits.Length >= 8)
+            return $"**** **** **** {digits[^4..]}";
+        return s;
+    }
     private static string Iso(DateTime d) => d.ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture);
 }

@@ -53,11 +53,11 @@ public sealed class ShopigoRepository(IOptionsMonitor<FurpaOptions> options)
     public async Task<List<PayMeta>> GetPaymentMethodsAsync(CancellationToken ct)
     {
         await using var c = await OpenAsync(ct);
-        await using var cmd = Cmd(c, "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED; SELECT pavo_mediator, pavo_type, name, [group] FROM payment_methods WITH (NOLOCK) ORDER BY sirano");
+        await using var cmd = Cmd(c, "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED; SELECT pavo_mediator, pavo_type, name, [group], id FROM payment_methods WITH (NOLOCK) ORDER BY sirano");
         await using var r = await cmd.ExecuteReaderAsync(ct);
         var list = new List<PayMeta>();
         while (await r.ReadAsync(ct))
-            list.Add(new PayMeta(r.GetInt32(0), r.GetInt32(1), r.GetString(2), r.IsDBNull(3) ? null : r.GetString(3)));
+            list.Add(new PayMeta(r.GetInt32(0), r.GetInt32(1), r.GetString(2), r.IsDBNull(3) ? null : r.GetString(3), r.IsDBNull(4) ? 0 : Convert.ToInt32(r.GetValue(4))));
         return list;
     }
 
@@ -217,6 +217,26 @@ GROUP BY CAST(r.received_at AS date), r.market_id;";
         while (await r.ReadAsync(ct))
             list.Add(new DailyRow(r.GetDateTime(0).Date, r.GetString(1).Trim(), r.GetInt32(2), r.IsDBNull(3) ? 0 : r.GetDouble(3)));
         return list;
+    }
+
+    /// <summary>Belirli tarih aralığındaki toplam başarılı satış tutarı (aylık hedef barı için).</summary>
+    public async Task<double> GetRangeTotalAsync(DateTime from, DateTime toExclusive, CancellationToken ct)
+    {
+        if (toExclusive <= from) return 0;
+        string sql = $@"
+SET NOCOUNT ON;
+SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+DECLARE @start int, @end int;
+SELECT @start = MIN(id), @end = MAX(id) FROM received_sales WITH (NOLOCK) WHERE received_at >= @day AND received_at < @next;
+SELECT ISNULL(SUM(r.total_price), 0)
+FROM received_sales r WITH (NOLOCK)
+WHERE r.id BETWEEN @start AND @end AND {SaleFilter} AND r.status = '4';";
+        await using var c = await OpenAsync(ct);
+        await using var cmd = Cmd(c, sql, 120);
+        cmd.Parameters.Add("@day", SqlDbType.DateTime2).Value = from.Date;
+        cmd.Parameters.Add("@next", SqlDbType.DateTime2).Value = toExclusive.Date;
+        var res = await cmd.ExecuteScalarAsync(ct);
+        return res is null or DBNull ? 0 : Convert.ToDouble(res);
     }
 
     /// <summary>Son okunan id'den sonra merkeze düşen yeni satışlar (canlı akış).</summary>

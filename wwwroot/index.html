@@ -7,7 +7,7 @@
   <meta name="theme-color" content="#0b0b10" />
   <title>FURPA Online · Canlı Ciro</title>
   <link rel="icon" href="img/furpa-logo.png" />
-  <link rel="stylesheet" href="css/app.css?v=61" />
+  <link rel="stylesheet" href="css/app.css?v=70" />
 </head>
 
 <body>
@@ -78,6 +78,18 @@
               </svg></span>
             <span class="nav-txt">Toplu Satışlar</span>
           </a>
+          <a class="nav-item" data-page="products">
+            <span class="nav-ico"><svg viewBox="0 0 24 24">
+                <path d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4" />
+              </svg></span>
+            <span class="nav-txt">Ürünler &amp; Reyon</span>
+          </a>
+          <a class="nav-item" data-page="receipt">
+            <span class="nav-ico"><svg viewBox="0 0 24 24">
+                <path d="M5 3h14v18l-2.5-1.8L14 21l-2-1.8L10 21l-2.5-1.8L5 21V3zM8 8h8M8 12h8M8 16h5" />
+              </svg></span>
+            <span class="nav-txt">Fiş Göster</span>
+          </a>
           <div class="nav-sep"></div>
           <a class="nav-item" data-page="registers">
             <span class="nav-ico"><svg viewBox="0 0 24 24">
@@ -138,6 +150,9 @@
             <kbd>/</kbd>
             <div class="search-results" id="searchResults"></div>
           </label>
+          <button class="btn-assistant" id="btnAssistant" title="Asistanı aç / kapat" aria-pressed="false">
+            <span class="asst-btn-ico">🤖</span><span class="asst-btn-lbl">Asistan: Kapalı</span>
+          </button>
           <button class="btn-sound" id="btnSound" title="Kasa ses efektini aç/kapat">🔕 Kasa Sesi</button>
           <button class="btn-light" id="btnFull">Tam Ekran</button>
           <button class="icon-btn btn-logout" id="btnLogout" title="Oturumu kapat">
@@ -198,10 +213,12 @@
             <div class="kpi-sub" id="kSepetSub">&nbsp;</div>
             <svg class="kpi-art" id="artLines" viewBox="0 0 130 88" preserveAspectRatio="xMaxYMid meet"></svg>
           </div>
-          <div class="card kpi" id="cardForecast">
+          <div class="card kpi kpi-clickable" id="cardForecast"
+            title="Günlük ve aylık ciro hedefini düzenlemek için tıklayın">
             <div class="kpi-title" id="kForecastTitle">Gün Sonu Tahmini</div>
             <div class="kpi-val" id="kForecast">₺0</div>
             <div class="kpi-sub" id="kForecastSub">&nbsp;</div>
+            <div class="kpi-goal"><i id="kGoalBar"></i></div>
             <svg class="kpi-art" id="artDots" viewBox="0 0 130 88" preserveAspectRatio="xMaxYMid meet"></svg>
           </div>
         </div>
@@ -366,6 +383,16 @@
         <div id="bulkBody"></div>
       </section>
 
+      <!-- ======================== PAGE: PRODUCTS -->
+      <section class="page" data-page="products">
+        <div id="productsBody"></div>
+      </section>
+
+      <!-- ======================== PAGE: RECEIPT -->
+      <section class="page" data-page="receipt">
+        <div id="receiptBody"></div>
+      </section>
+
       <!-- ======================== PAGE: REGISTERS -->
       <section class="page" data-page="registers">
         <div class="reg-summary" id="regSummary"></div>
@@ -388,6 +415,35 @@
 
   <div class="tooltip" id="tooltip"></div>
   <div class="toasts" id="toasts"></div>
+
+  <!-- ============================== GOAL MODAL -->
+  <div class="goal-modal" id="goalModal" hidden>
+    <div class="goal-backdrop" id="goalBackdrop"></div>
+    <form class="card goal-card" id="goalForm">
+      <div class="panel-head">
+        <h2>Ciro Hedefleri <small>boş bırakılırsa otomatik 4 hafta ortalaması kullanılır</small></h2>
+      </div>
+      <div class="goal-fields">
+        <label class="login-field">
+          <span>Günlük Ciro Hedefi (₺)</span>
+          <div class="login-inp-wrap">
+            <input type="number" id="goalDailyInp" min="0" step="1000" placeholder="Örn. 2500000" />
+          </div>
+        </label>
+        <label class="login-field">
+          <span>Aylık Ciro Hedefi (₺)</span>
+          <div class="login-inp-wrap">
+            <input type="number" id="goalMonthlyInp" min="0" step="10000" placeholder="Örn. 75000000" />
+          </div>
+        </label>
+      </div>
+      <div class="goal-actions">
+        <button type="button" class="btn-light" id="goalReset">Otomatiğe Al</button>
+        <button type="button" class="btn-light" id="goalCancel">İptal</button>
+        <button type="submit" class="btn-apply">Kaydet</button>
+      </div>
+    </form>
+  </div>
   <canvas class="fx-canvas" id="fxCanvas"></canvas>
   <canvas class="confetti" id="confetti"></canvas>
   <div class="loading" id="loading" hidden>
@@ -459,7 +515,7 @@
     </form>
   </div>
 
-  <script type="module" src="js/app.js?v=67"></script>
+  <script type="module" src="js/app.js?v=95"></script>
 </body>
 
 </html>

@@ -56,6 +56,8 @@ public sealed class LivePoller(
                         past.Add(await shop.GetDaySlotTotalsAsync(today.AddDays(-7 * k), ct));
                     var yesterday = await shop.GetDaySlotTotalsAsync(today.AddDays(-1), ct);
                     state.SetForecast(past, yesterday);
+                    var monthStart = new DateTime(today.Year, today.Month, 1);
+                    state.SetMonthPastCiro(await shop.GetRangeTotalAsync(monthStart, today, ct));
                     _forecastDay = today;
                 });
 

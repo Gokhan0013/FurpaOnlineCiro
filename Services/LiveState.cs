@@ -35,7 +35,8 @@ public sealed class LiveState(RegionCatalog regions, IOptionsMonitor<FurpaOption
 
     private double[] _shareCurve = new double[Slots];
     private double[] _yesterdayCum = new double[Slots];
-    private double _avgTotal, _yesterdayTotal;
+    private double[] _lastWeekCum = new double[Slots];
+    private double _avgTotal, _yesterdayTotal, _lastWeekTotal, _monthPastCiro;
     private int _forecastDays;
 
     private DateTime? _lastDataAt, _lastPollAt;
@@ -86,8 +87,16 @@ public sealed class LiveState(RegionCatalog regions, IOptionsMonitor<FurpaOption
             var ycum = new double[Slots]; double c = 0;
             for (int s = 0; s < Slots; s++) { c += yesterday[s]; ycum[s] = c; }
             _yesterdayCum = ycum;
+
+            var lw = pastDays.FirstOrDefault() ?? new double[Slots];
+            _lastWeekTotal = lw.Sum();
+            var lwcum = new double[Slots]; double lc = 0;
+            for (int s = 0; s < Slots; s++) { lc += lw[s]; lwcum[s] = lc; }
+            _lastWeekCum = lwcum;
         }
     }
+
+    public void SetMonthPastCiro(double ciro) { lock (_gate) _monthPastCiro = ciro; }
 
     public void MarkOk() { lock (_gate) { _dbOk = true; _error = null; _lastPollAt = DateTime.Now; } }
     public void MarkError(string msg) { lock (_gate) { _dbOk = false; _error = msg; } }
@@ -280,6 +289,7 @@ public sealed class LiveState(RegionCatalog regions, IOptionsMonitor<FurpaOption
             }
             forecast = Math.Max(forecast, ciro);
             double ySame = ShareAt(_yesterdayCum, nowSlot, frac);
+            double lwSame = ShareAt(_lastWeekCum, nowSlot, frac);
 
             // Kasalar
             var activeLimit = now.AddMinutes(-o.ActiveRegisterMinutes);
@@ -293,11 +303,13 @@ public sealed class LiveState(RegionCatalog regions, IOptionsMonitor<FurpaOption
                 R(_yesterdayTotal), R(ySame),
                 _active, _cancelCount, R(_cancelAmount),
                 activeRegisters, totalRegisters, activeStores, storeIds.Count,
-                R(lastHourCiro), lastHourFis);
+                R(lastHourCiro), lastHourFis,
+                R(_lastWeekTotal), R(lwSame), R(_monthPastCiro + ciro));
 
             var slots = new SlotsDto(15, nowSlot, regionDefs.Select(r => r.Id).ToList(),
                 regionSlots.Select(arr => arr.Select(R).ToArray()).ToArray(), countSlots,
-                _yesterdayCum.Select(R).ToArray(), _shareCurve.Select(v => Math.Round(v, 4)).ToArray());
+                _yesterdayCum.Select(R).ToArray(), _shareCurve.Select(v => Math.Round(v, 4)).ToArray(),
+                _lastWeekCum.Select(R).ToArray());
 
             var snap = new SnapshotDto(false, Iso(now), day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
                 _dbOk, _error, _warning, _lastDataAt is null ? null : Iso(_lastDataAt.Value), _lastPollAt is null ? null : Iso(_lastPollAt.Value),

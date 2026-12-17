@@ -261,6 +261,7 @@ function renderDetailRow(uuid, accentColor) {
     ['Bölge', F.esc(d.regionName || '—')],
     ['Fiş Numarası', F.esc(d.receiptNo || '#' + d.id)],
     d.invoiceNo ? ['Fatura / E-Belge', `<b>${F.esc(d.invoiceNo)}</b>${d.docType ? ` (${F.esc(d.docType)})` : ''}`] : null,
+    d.inquiryLink ? ['Fiş / E-Belge Linki', /^https?:\/\//i.test(d.inquiryLink) ? `<a href="${F.esc(d.inquiryLink)}" target="_blank" rel="noopener noreferrer" class="rc-link">Fiş Linkini Aç ↗</a>` : F.esc(d.inquiryLink)] : null,
     ['Satış Zamanı', dmyTime(d.at)],
     ['Kasiyer', F.esc(d.cashier || '—')],
     d.customer ? ['Müşteri / VKN', `<b>${F.esc(d.customer)}</b>`] : null,

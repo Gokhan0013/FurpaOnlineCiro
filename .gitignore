@@ -3,6 +3,7 @@ obj/
 publish/
 .vs/
 *.user
-appsettings.Local.json
+appsettings.Local.json*
+*.bak
 run.log
 run.err

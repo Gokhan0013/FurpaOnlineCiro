@@ -2,7 +2,10 @@
 import * as F from './fmt.js?v=7';
 import { CashFx, Network, Orb, PAY_COLORS, Rose, StackedBars, artCandles, artDots, artLines, artWave, confetti, hideTip, neonRegionColor, playCashChime, showTip, sparkline } from './charts.js?v=37';
 import { renderReportView } from './report.js?v=8';
-import { renderBulkView } from './bulk.js?v=6';
+import { renderBulkView } from './bulk.js?v=7';
+import { renderProductsView } from './products.js?v=1';
+import { renderReceiptView } from './receipt.js?v=6';
+import { createAssistant } from './assistant.js?v=18';
 
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
@@ -33,8 +36,8 @@ const net = new Network($('#network'));
 const cashFx = new CashFx($('#fxCanvas'));
 
 const ui = { range: null, openStores: new Set(), page: 'home', leaders: 'day', race: 'day', board: 'day', storeRegion: 'all', storeSort: { k: 'rank', dir: 1 }, regFilter: 'all', search: '' };
-const PAGES = { home: 'Ana Sayfa', race: 'Bölge Yarışı', stores: 'Mağazalar', heat: 'Isı Haritası', flow: 'Canlı Fiş Akışı', report: 'Rapor', bulk: 'Toplu Satışlar', registers: 'Kasa Sağlığı' };
-const HERO = { home: 'Anlık Ciro', race: 'Bölgeler yarışıyor.', stores: 'Her mağaza, her an.', heat: 'Hangi saatte kim yanıyor?', flow: 'Kasalardan düşen her fiş.', report: 'Tarih aralığı raporu.', bulk: '10.000 TL ve üzeri büyük satışlar.', registers: 'Kasaların nabzı.' };
+const PAGES = { home: 'Ana Sayfa', race: 'Bölge Yarışı', stores: 'Mağazalar', heat: 'Isı Haritası', flow: 'Canlı Fiş Akışı', report: 'Rapor', bulk: 'Toplu Satışlar', products: 'Ürünler & Reyon', receipt: 'Fiş Göster', registers: 'Kasa Sağlığı' };
+const HERO = { home: 'Anlık Ciro', race: 'Bölgeler yarışıyor.', stores: 'Her mağaza, her an.', heat: 'Hangi saatte kim yanıyor?', flow: 'Kasalardan düşen her fiş.', report: 'Tarih aralığı raporu.', bulk: '10.000 TL ve üzeri büyük satışlar.', products: 'En çok satan ürünler ve reyon payları.', receipt: 'Şube ve fiş seçerek detay inceleyin.', registers: 'Kasaların nabzı.' };
 
 // =====================================================================
 // Bağlantı (SSE + kesintisiz otomatik yoklama yedeği)
@@ -106,6 +109,7 @@ function onSnapshot(s) {
   lastSnapAt = Date.now();
   const splashWait = hideSplash();
   liveSnap = s;
+  assistant.onLive(s);
   if (ui.range) {
     if (ui.range.to >= s.day && (ui.page === 'report' || ui.page === 'bulk')) renderPage();
     return;   // geçmiş tarih seçiliyken canlı akış ekrana yansımaz (arka planda hazır tutulur)
@@ -174,6 +178,7 @@ function onSnapshot(s) {
 }
 
 function onSales(list) {
+  assistant.onSales(list);
   if (!S || ui.range || !list?.length) return;
   const fresh = list.filter(x => !seenFeedIds.has(x.id));
   if (!fresh.length) return;
@@ -524,7 +529,233 @@ function go(page) {
 
 function renderPage() {
   if (!S) return;
-  ({ home: renderHome, race: renderRace, stores: renderStores, heat: renderHeat, flow: renderFlow, report: renderReport, bulk: renderBulk, registers: renderRegisters })[ui.page]?.();
+  ({ home: renderHome, race: renderRace, stores: renderStores, heat: renderHeat, flow: renderFlow, report: renderReport, bulk: renderBulk, products: renderProducts, receipt: renderReceipt, registers: renderRegisters })[ui.page]?.();
+}
+
+// =====================================================================
+// FİŞ GÖSTER (Şube + Fiş Seçimi -> Fiş Detayı)
+// =====================================================================
+const receiptUi = {
+  market: '',
+  date: '',
+  pay: 'all',
+  paySummary: [],
+  query: '',
+  receipts: [],
+  loadingList: false,
+  listError: null,
+  uuid: '',
+  detail: null,
+  loadingDetail: false,
+  detailError: null,
+  listSeq: 0,
+  detailSeq: 0
+};
+
+async function fetchStoreReceipts() {
+  if (!receiptUi.market) return;
+  const seq = ++receiptUi.listSeq;
+  const dt = receiptUi.date || liveSnap?.day || ymd(now());
+  receiptUi.loadingList = true;
+  receiptUi.listError = null;
+  receiptUi.receipts = [];
+  receiptUi.uuid = '';
+  receiptUi.detail = null;
+  receiptUi.detailError = null;
+  renderReceipt(true);
+  try {
+    let url = `api/receipts?market=${encodeURIComponent(receiptUi.market)}&from=${encodeURIComponent(dt)}&to=${encodeURIComponent(dt)}`;
+    if (receiptUi.pay && receiptUi.pay !== 'all') url += `&pay=${encodeURIComponent(receiptUi.pay)}`;
+    const r = await fetch(url, { cache: 'no-store' });
+    const d = await r.json().catch(() => ({}));
+    if (seq !== receiptUi.listSeq) return;
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    receiptUi.receipts = d.receipts || [];
+    if (Array.isArray(d.paySummary)) receiptUi.paySummary = d.paySummary;
+  } catch (e) {
+    if (seq !== receiptUi.listSeq) return;
+    receiptUi.listError = e?.message || 'Fiş listesi alınamadı.';
+  } finally {
+    if (seq === receiptUi.listSeq) {
+      receiptUi.loadingList = false;
+      renderReceipt(true);
+    }
+  }
+}
+
+async function fetchReceiptDetail(uuid) {
+  receiptUi.uuid = uuid || '';
+  receiptUi.detail = null;
+  receiptUi.detailError = null;
+  if (!uuid) {
+    receiptUi.loadingDetail = false;
+    renderReceipt(true);
+    return;
+  }
+  const seq = ++receiptUi.detailSeq;
+  receiptUi.loadingDetail = true;
+  renderReceipt(true);
+  try {
+    const r = await fetch(`api/bulk/detail?uuid=${encodeURIComponent(uuid)}`, { cache: 'no-store' });
+    const d = await r.json().catch(() => ({}));
+    if (seq !== receiptUi.detailSeq) return;
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    receiptUi.detail = d;
+  } catch (e) {
+    if (seq !== receiptUi.detailSeq) return;
+    receiptUi.detailError = e?.message || 'Fiş detayı alınamadı.';
+  } finally {
+    if (seq === receiptUi.detailSeq) {
+      receiptUi.loadingDetail = false;
+      renderReceipt(true);
+    }
+  }
+}
+
+function renderReceipt(forceRedraw = false) {
+  const box = $('#receiptBody');
+  if (!box || !S) return;
+  const today = liveSnap?.day || ymd(now());
+  if (!receiptUi.date) receiptUi.date = ui.range?.from || today;
+  const stores = (liveSnap?.stores?.length ? liveSnap.stores : S.stores) || [];
+
+  // Canlı SSE güncellemelerinde formun yeniden çizilip kullanıcı girişini bozmasını engelle
+  const sig = `${stores.length}|${receiptUi.market}|${receiptUi.date}|${receiptUi.pay}|${receiptUi.query}|${receiptUi.loadingList}|${receiptUi.listError || ''}|${receiptUi.receipts.length}|${receiptUi.uuid}|${receiptUi.loadingDetail}|${receiptUi.detailError || ''}|${receiptUi.detail ? receiptUi.detail.uuid : ''}`;
+  if (!forceRedraw && box.dataset.sig === sig) return;
+  box.dataset.sig = sig;
+
+  renderReceiptView(box, receiptUi, stores, today, {
+    onMarketChange: m => {
+      receiptUi.market = m;
+      receiptUi.pay = 'all';
+      receiptUi.paySummary = [];
+      receiptUi.query = '';
+      if (m) fetchStoreReceipts();
+      else {
+        receiptUi.receipts = [];
+        receiptUi.uuid = '';
+        receiptUi.detail = null;
+        receiptUi.listError = null;
+        renderReceipt(true);
+      }
+    },
+    onDateChange: dt => {
+      receiptUi.date = dt;
+      receiptUi.pay = 'all';
+      receiptUi.paySummary = [];
+      if (receiptUi.market) fetchStoreReceipts();
+      else renderReceipt(true);
+    },
+    onPayChange: p => {
+      receiptUi.pay = p || 'all';
+      if (receiptUi.market) fetchStoreReceipts();
+      else renderReceipt(true);
+    },
+    onReceiptChange: uuid => fetchReceiptDetail(uuid),
+    onCloseDetail: () => {
+      receiptUi.detailSeq++;
+      receiptUi.uuid = '';
+      receiptUi.detail = null;
+      receiptUi.loadingDetail = false;
+      receiptUi.detailError = null;
+      renderReceipt(true);
+    },
+    onRefresh: () => fetchStoreReceipts(),
+    onQueryChange: (q, caret) => {
+      receiptUi.query = q;
+      renderReceipt(true);
+      const inp = $('#rcSearch');
+      if (inp) { inp.focus(); try { inp.setSelectionRange(caret, caret); } catch { } }
+    }
+  });
+}
+
+// =====================================================================
+// ÜRÜNLER & REYON (En çok satan ürünler + Mikro reyon dağılımı)
+// =====================================================================
+const prodUi = {
+  sortBy: 'amount',
+  category: 'all',
+  query: '',
+  key: null,
+  data: null,
+  loading: false,
+  error: null,
+  lastFetchedAt: 0
+};
+
+function renderProducts(forceRedraw = false) {
+  const box = $('#productsBody');
+  if (!box || !S) return;
+  const curDay = liveSnap?.day || ymd(now());
+  const from = ui.range ? ui.range.from : curDay;
+  const to = ui.range ? ui.range.to : curDay;
+  const key = `${from}|${to}`;
+  const liveExpired = to >= curDay && prodUi.data && Date.now() - prodUi.lastFetchedAt > 25000;
+
+  if (prodUi.key !== key) {
+    prodUi.key = key;
+    prodUi.data = null;
+    prodUi.loading = true;
+    prodUi.error = null;
+    prodUi.lastFetchedAt = 0;
+    box.dataset.sig = '';
+    fetchProducts(key, from, to, false);
+  } else if (liveExpired && !prodUi.loading) {
+    fetchProducts(key, from, to, true);
+  }
+
+  if (prodUi.loading && !prodUi.data) {
+    box.innerHTML = `<div class="card panel rp-empty"><span class="range-spin" style="display:inline-block"></span><h2>Ürün ve reyon verileri hazırlanıyor…</h2>
+      <p>${from === to ? fmtDay(from) : rangeLabel()} için satış kalemleri analiz ediliyor.</p></div>`;
+    return;
+  }
+  if (prodUi.error && !prodUi.data) {
+    box.dataset.sig = '';
+    box.innerHTML = `<div class="card panel rp-empty"><h2>Ürün raporu hazırlanamadı</h2><p>${F.esc(prodUi.error)}</p></div>`;
+    return;
+  }
+  if (!prodUi.data) return;
+
+  const sig = `${key}|${prodUi.lastFetchedAt}|${prodUi.sortBy}|${prodUi.category}|${prodUi.query}`;
+  if (!forceRedraw && box.dataset.sig === sig) return;
+  box.dataset.sig = sig;
+
+  renderProductsView(box, prodUi, {
+    onCategoryChange: c => { prodUi.category = c; renderProducts(true); },
+    onSortChange: s => { prodUi.sortBy = s; renderProducts(true); },
+    onQueryChange: (q, caret) => {
+      prodUi.query = q;
+      renderProducts(true);
+      const inp = $('#prSearch');
+      if (inp) { inp.focus(); try { inp.setSelectionRange(caret, caret); } catch { } }
+    }
+  });
+}
+
+function fetchProducts(key, from, to, silent) {
+  prodUi.loading = true;
+  if (!silent) prodUi.error = null;
+  fetch(`api/products?from=${from}&to=${to}`, { cache: 'no-store' })
+    .then(async r => {
+      const d = await r.json().catch(() => null);
+      if (!r.ok) throw new Error(d?.error || `HTTP ${r.status}`);
+      return d;
+    })
+    .then(d => {
+      if (prodUi.key !== key) return;
+      prodUi.data = d;
+      prodUi.loading = false;
+      prodUi.error = null;
+      prodUi.lastFetchedAt = Date.now();
+      if (ui.page === 'products') renderProducts(true);
+    })
+    .catch(err => {
+      if (prodUi.key !== key) return;
+      prodUi.loading = false;
+      if (!silent) prodUi.error = err?.message || 'Bağlantı hatası';
+      if (ui.page === 'products' && !silent) renderProducts(true);
+    });
 }
 
 // =====================================================================
@@ -702,12 +933,16 @@ function renderHome() {
     F.countTo($('#kFis'), shownFis || k.fis, F.num, 1250);
   }
   const dy = k.yesterdaySameTime > 0 ? k.ciro / k.yesterdaySameTime - 1 : 0;
+  const dlw = k.lastWeekSameTime > 0 ? k.ciro / k.lastWeekSameTime - 1 : 0;
   const days = ui.range ? ui.range.days : 1;
-  $('#kCiroSub').innerHTML = ui.range
-    ? `${k.activeStores} mağaza · ${days} günlük dönem`
-    : k.yesterdaySameTime > 0
-      ? `Dün bu saatte ${F.moneyShort(k.yesterdaySameTime)} <span class="${dy >= 0 ? 'up' : 'down'}">${dy >= 0 ? '▲' : '▼'} ${F.pct(Math.abs(dy))}</span>`
-      : `${k.activeStores} mağazada satış var`;
+  if (ui.range) {
+    $('#kCiroSub').textContent = `${k.activeStores} mağaza · ${days} günlük dönem`;
+  } else {
+    const parts = [];
+    if (k.yesterdaySameTime > 0) parts.push(`Dün <span class="${dy >= 0 ? 'up' : 'down'}">${dy >= 0 ? '▲' : '▼'} ${F.pct(Math.abs(dy))}</span>`);
+    if (k.lastWeekSameTime > 0) parts.push(`G.Hafta <span class="${dlw >= 0 ? 'up' : 'down'}">${dlw >= 0 ? '▲' : '▼'} ${F.pct(Math.abs(dlw))}</span>`);
+    $('#kCiroSub').innerHTML = parts.length ? parts.join(' · ') : `${k.activeStores} mağazada satış var`;
+  }
   $('#kFisSub').textContent = ui.range
     ? `Günlük ortalama: ${F.num(k.fis / days)} fiş`
     : `Son 1 saat: ${F.num(k.lastHourFis)} fiş`;
@@ -715,11 +950,25 @@ function renderHome() {
   $('#kSepetSub').textContent = `İptal: ${F.num(k.cancelCount)} fiş · ${F.moneyShort(k.cancelAmount)}`;
   $('#kForecastTitle').textContent = ui.range ? 'Günlük Ortalama Ciro' : 'Gün Sonu Tahmini';
   F.countTo($('#kForecast'), ui.range ? k.ciro / days : k.forecast, F.money, 1250);
-  $('#kForecastSub').textContent = ui.range
-    ? `${days} gün toplamı ${F.moneyShort(k.ciro)}`
-    : k.forecastDays > 0
-      ? `Gün %${Math.round(k.forecastShare * 100)} tamamlandı · ${k.forecastDays} hafta baz`
-      : 'Geçmiş veri bekleniyor';
+
+  const goals = getGoals();
+  const dailyGoal = goals.daily > 0 ? goals.daily : (k.avgDayTotal > 0 ? k.avgDayTotal : 0);
+  const dailyPct = !ui.range && dailyGoal > 0 ? (k.ciro / dailyGoal) : (ui.range ? 1 : 0);
+  const goalBar = $('#kGoalBar');
+  if (goalBar) {
+    goalBar.style.width = `${Math.min(100, Math.max(0, Math.round(dailyPct * 100)))}%`;
+    goalBar.classList.toggle('over', dailyPct >= 1);
+  }
+  if (ui.range) {
+    $('#kForecastSub').textContent = `${days} gün toplamı ${F.moneyShort(k.ciro)}`;
+  } else {
+    const gParts = [];
+    if (dailyGoal > 0) gParts.push(`Hedef %${Math.round(dailyPct * 100)}`);
+    else if (k.forecastDays > 0) gParts.push(`Gün %${Math.round(k.forecastShare * 100)}`);
+    if (goals.monthly > 0 && k.monthCiro > 0) gParts.push(`Ay %${Math.round((k.monthCiro / goals.monthly) * 100)}`);
+    else if (k.forecastDays > 0 && dailyGoal > 0) gParts.push(`${k.forecastDays} hf baz`);
+    $('#kForecastSub').textContent = gParts.length ? `🎯 ${gParts.join(' · ')}` : '🎯 Hedef belirlemek için tıklayın';
+  }
 
   const hourly = [];
   for (let h = 0; h <= Math.floor(sl.nowSlot / 4); h++) hourly.push(totals.slice(h * 4, h * 4 + 4).reduce((a, b) => a + b, 0));
@@ -1558,14 +1807,15 @@ function toggleCommand(on = !document.body.classList.contains('tv')) {
 const btnCmdEl = $('#btnCommand');
 if (btnCmdEl) btnCmdEl.onclick = () => toggleCommand();
 
-// Başlat (adres sonuna #tv eklenirse ekran doğrudan komuta merkezi görünümünde açılır)
+// Başlat (adres sonuna #tv eklenirse giriş sonrası komuta merkezi görünümünde açılır)
 const AUTH_KEY = 'furpa_auth';
 const startTv = location.hash === '#tv';
-if (startTv) document.body.classList.add('tv');
 
 let appStarted = false;
 function startApp() {
+  if (startTv) document.body.classList.add('tv');
   showSplash();
+  assistant.start();
   if (Date.now() - lastMarketAt >= MARKET_REFRESH_MS) fetchMarkets();
   go(startTv ? 'home' : location.hash.slice(1) || 'home');
   if (!appStarted) {
@@ -1576,35 +1826,31 @@ function startApp() {
   }
 }
 
-function isAuthenticated() {
-  const raw = sessionStorage.getItem(AUTH_KEY) || localStorage.getItem(AUTH_KEY);
-  if (!raw) return false;
+async function checkServerSession() {
+  // Eski tarayıcı token kalıntılarını temizle; oturum artık sunucu HttpOnly çerezinde tutulur
+  try { sessionStorage.removeItem(AUTH_KEY); localStorage.removeItem(AUTH_KEY); } catch { }
   try {
-    const parsed = JSON.parse(raw);
-    if (!parsed?.accessToken) return false;
-    if (parsed.expiresAt && parsed.expiresAt <= Date.now()) {
-      sessionStorage.removeItem(AUTH_KEY);
-      localStorage.removeItem(AUTH_KEY);
-      return false;
-    }
-    return true;
+    const resp = await fetch('api/auth/me', { cache: 'no-store' });
+    if (!resp.ok) return false;
+    const data = await resp.json();
+    return !!data?.authenticated;
   } catch {
     return false;
   }
 }
 
-async function verifyLogin(email, password) {
+async function verifyLogin(email, password, remember) {
   if (!email || !password) {
     return { ok: false, error: 'E-posta ve şifre boş bırakılamaz.' };
   }
   const resp = await fetch('api/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email, password })
+    body: JSON.stringify({ email, password, remember: !!remember })
   });
   let data = null;
   try { data = await resp.json(); } catch { }
-  if (!resp.ok || !data?.accessToken) {
+  if (!resp.ok || (!data?.ok && !data?.accessToken)) {
     const rawMsg = String(data?.error || data?.message || data?.detail || data?.title || '').trim();
     const isAuthFail = resp.status === 400 || resp.status === 401 || resp.status === 403 || /^failed$/i.test(rawMsg);
     return {
@@ -1614,15 +1860,18 @@ async function verifyLogin(email, password) {
   }
   return {
     ok: true,
-    user: email,
-    tokenType: data.tokenType || 'Bearer',
-    accessToken: data.accessToken,
-    refreshToken: data.refreshToken || '',
-    expiresIn: Number(data.expiresIn || 3600)
+    user: data.user || email
   };
 }
 
-function initLoginGate() {
+const assistant = createAssistant({
+  getLive: () => liveSnap, now, go, toast,
+  getPage: () => ui.page,
+  getRange: () => ui.range,
+  getFeed: () => recentFeed
+});
+
+async function initLoginGate() {
   const gate = $('#loginGate');
   const form = $('#loginForm');
   const userEl = $('#loginUser');
@@ -1670,25 +1919,10 @@ function initLoginGate() {
     }
 
     try {
-      const res = await verifyLogin(username, password);
+      const res = await verifyLogin(username, password, !!remEl?.checked);
       if (!res?.ok) {
         showError(res?.error || 'Giriş başarısız.');
         return;
-      }
-      const payload = JSON.stringify({
-        user: res.user || username,
-        tokenType: res.tokenType,
-        accessToken: res.accessToken,
-        refreshToken: res.refreshToken,
-        expiresAt: Date.now() + (res.expiresIn || 3600) * 1000,
-        at: Date.now()
-      });
-      if (remEl?.checked) {
-        localStorage.setItem(AUTH_KEY, payload);
-        sessionStorage.removeItem(AUTH_KEY);
-      } else {
-        sessionStorage.setItem(AUTH_KEY, payload);
-        localStorage.removeItem(AUTH_KEY);
       }
       if (passEl) passEl.value = '';
       gate.classList.add('done');
@@ -1704,13 +1938,15 @@ function initLoginGate() {
     }
   };
 
-  const doLogout = () => {
-    sessionStorage.removeItem(AUTH_KEY);
-    localStorage.removeItem(AUTH_KEY);
+  const doLogout = async () => {
+    await assistant.sayBye('Görüşürüz Patron, kendini özletme lütfen.');
+    try { await fetch('api/logout', { method: 'POST' }); } catch { }
+    try { sessionStorage.removeItem(AUTH_KEY); localStorage.removeItem(AUTH_KEY); } catch { }
     showError('');
     if (passEl) passEl.value = '';
     $('.app')?.classList.remove('menu-open');
     document.body.classList.remove('fs', 'tv');
+    assistant.stop({ keepSpeech: true });
     if (isFull()) document.exitFullscreen?.().catch(() => { });
     gate.hidden = false;
     requestAnimationFrame(() => {
@@ -1721,11 +1957,13 @@ function initLoginGate() {
   if (logoutEl) logoutEl.onclick = doLogout;
   if (logoutMobEl) logoutMobEl.onclick = doLogout;
 
-  if (startTv || isAuthenticated()) {
+  const authed = await checkServerSession();
+  if (authed) {
     gate.classList.add('done');
     gate.hidden = true;
     startApp();
   } else {
+    document.body.classList.remove('tv');
     gate.hidden = false;
     gate.classList.remove('done');
     setTimeout(() => userEl?.focus(), 60);
@@ -1734,11 +1972,63 @@ function initLoginGate() {
 
 initLoginGate();
 
-// Açık olan tüm canlı sayfaların (Rapor, Toplu Satışlar, Mağazalar, Kasa Sağlığı) otomatik güncellenmesi
+// =====================================================================
+// HEDEFLER (Günlük / Aylık Ciro Hedefi) & WHATSAPP YÖNETİCİ ÖZETİ
+// =====================================================================
+const GOALS_KEY = 'furpa_goals';
+function getGoals() {
+  try {
+    const g = JSON.parse(localStorage.getItem(GOALS_KEY) || '{}');
+    return { daily: Number(g.daily) || 0, monthly: Number(g.monthly) || 0 };
+  } catch { return { daily: 0, monthly: 0 }; }
+}
+
+function initGoalModal() {
+  const modal = $('#goalModal');
+  const form = $('#goalForm');
+  const card = $('#cardForecast');
+  const dInp = $('#goalDailyInp');
+  const mInp = $('#goalMonthlyInp');
+  const btnCancel = $('#goalCancel');
+  const btnReset = $('#goalReset');
+  const backdrop = $('#goalBackdrop');
+  if (!modal || !form || !card) return;
+
+  const close = () => { modal.hidden = true; };
+  card.onclick = () => {
+    const g = getGoals();
+    if (dInp) dInp.value = g.daily > 0 ? String(g.daily) : '';
+    if (mInp) mInp.value = g.monthly > 0 ? String(g.monthly) : '';
+    modal.hidden = false;
+    setTimeout(() => dInp?.focus(), 40);
+  };
+  if (btnCancel) btnCancel.onclick = close;
+  if (backdrop) backdrop.onclick = close;
+  if (btnReset) btnReset.onclick = () => {
+    localStorage.removeItem(GOALS_KEY);
+    close();
+    if (S && ui.page === 'home') renderHome();
+    toast('Ciro hedefleri otomatik moda alındı.');
+  };
+  form.onsubmit = e => {
+    e.preventDefault();
+    const daily = Math.max(0, Number(dInp?.value) || 0);
+    const monthly = Math.max(0, Number(mInp?.value) || 0);
+    localStorage.setItem(GOALS_KEY, JSON.stringify({ daily, monthly }));
+    close();
+    if (S && ui.page === 'home') renderHome();
+    toast('Ciro hedefleri güncellendi.', true);
+  };
+}
+initGoalModal();
+
+
+
+// Açık olan tüm canlı sayfaların (Rapor, Toplu Satışlar, Ürünler, Mağazalar, Kasa Sağlığı) otomatik güncellenmesi
 setInterval(() => {
   if (document.hidden || !S) return;
   const curDay = liveSnap?.day || ymd(now());
-  if (ui.page === 'report' || ui.page === 'bulk') {
+  if (ui.page === 'report' || ui.page === 'bulk' || ui.page === 'products') {
     if (!ui.range || ui.range.to >= curDay) renderPage();
   } else if (!ui.range && (ui.page === 'registers' || ui.page === 'stores')) {
     renderChrome();
