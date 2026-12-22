@@ -129,7 +129,9 @@ GROUP BY sale_uuid;
 
 SELECT sale_uuid, payment_method, amount, payment_method_id
 FROM payments WITH (NOLOCK)
-WHERE sale_uuid IN (SELECT value FROM STRING_SPLIT(@u, ',')) AND deleted_at IS NULL;";
+WHERE sale_uuid IN (SELECT value FROM STRING_SPLIT(@u, ','))
+  AND deleted_at IS NULL
+  AND ISNULL(payment_method, '') <> '27' AND ISNULL(payment_method_id, 0) <> 8;";
 
                     await using var sub = new SqlCommand(subSql, c) { CommandTimeout = 60 };
                     sub.Parameters.Add("@u", SqlDbType.NVarChar, -1).Value = joined;
@@ -351,6 +353,8 @@ BEGIN
         INNER JOIN dbo.payments o WITH (NOLOCK)
             ON o.sale_uuid = su.uuid
            AND o.deleted_at IS NULL
+           AND ISNULL(o.payment_method, '') <> '27'
+           AND ISNULL(o.payment_method_id, 0) <> 8
         OUTER APPLY (
             SELECT TOP 1 pm.name, pm.pavo_mediator, pm.pavo_type
             FROM dbo.payment_methods pm WITH (NOLOCK)
@@ -412,6 +416,8 @@ BEGIN
     INNER JOIN dbo.payments o WITH (NOLOCK)
         ON o.sale_uuid = su.uuid
        AND o.deleted_at IS NULL
+       AND ISNULL(o.payment_method, '') <> '27'
+       AND ISNULL(o.payment_method_id, 0) <> 8
     OUTER APPLY (
         SELECT TOP 1 pm.name, pm.pavo_mediator, pm.pavo_type
         FROM dbo.payment_methods pm WITH (NOLOCK)
@@ -584,6 +590,113 @@ END";
         });
     }
 
+    /// <summary>Belirli bir ödeme kanalının (ör. BKM Tech Pos, Nakit, Pluxee) şube bazlı ciro ve işlem dağılımı.</summary>
+    public async Task<string> GetPaymentStoresJsonAsync(string methodName, DateTime from, DateTime to, CancellationToken ct)
+    {
+        methodName = methodName.Trim();
+        var meta = await GetMetaAsync(ct);
+        var excluded = new HashSet<string>(options.CurrentValue.ExcludedMarkets.Select(x => x.Trim()), StringComparer.OrdinalIgnoreCase);
+
+        const string sql = @"
+SET NOCOUNT ON;
+SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+
+DECLARE @start bigint, @end bigint;
+SELECT @start = MIN(id), @end = MAX(id)
+FROM dbo.received_sales WITH (NOLOCK)
+WHERE received_at >= @day AND received_at < @next;
+
+IF @start IS NOT NULL AND @end IS NOT NULL
+BEGIN
+    SELECT r.market_id, p.payment_method, p.payment_method_id,
+           COUNT(*) AS Cnt, COUNT(DISTINCT r.uuid) AS Fis,
+           SUM(ISNULL(p.amount, 0)) AS Amt, MAX(r.created_at) AS LastAt
+    FROM dbo.received_sales r WITH (NOLOCK)
+    INNER JOIN dbo.payments p WITH (NOLOCK)
+        ON p.sale_uuid = r.uuid
+       AND p.deleted_at IS NULL
+       AND ISNULL(p.payment_method, '') <> '27'
+       AND ISNULL(p.payment_method_id, 0) <> 8
+    WHERE r.id BETWEEN @start AND @end
+      AND r.received_at >= @day AND r.received_at < @next
+      AND r.deleted_at IS NULL
+      AND ISNULL(CAST(r.is_refund AS int), 0) = 0
+      AND r.status = '4'
+    GROUP BY r.market_id, p.payment_method, p.payment_method_id;
+END";
+
+        var byMarket = new Dictionary<string, (double Amt, int Cnt, int Fis, DateTime LastAt)>(StringComparer.OrdinalIgnoreCase);
+        await using var c = await OpenAsync(ct);
+        await using var cmd = new SqlCommand(sql, c) { CommandTimeout = 60 };
+        cmd.Parameters.Add("@day", SqlDbType.DateTime2).Value = from.Date;
+        cmd.Parameters.Add("@next", SqlDbType.DateTime2).Value = to.Date.AddDays(1);
+
+        var trCmp = StringComparer.Create(CultureInfo.GetCultureInfo("tr-TR"), true);
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        while (await r.ReadAsync(ct))
+        {
+            var market = r.GetString(0).Trim();
+            if (excluded.Contains(market)) continue;
+            var code = ParseCode(r.IsDBNull(1) ? null : r.GetString(1));
+            int? mid = r.IsDBNull(2) ? null : Convert.ToInt32(r.GetValue(2));
+            // LiveState.ItemName ile birebir eşleşme (code 0 -> Furpa Kart, code 14 -> Online Sipariş) + id bazlı ad
+            var liveName = code == 0
+                ? "Furpa Kart"
+                : code == 14
+                    ? "Online Sipariş"
+                    : (meta.Pay.TryGetValue(code, out var pm) ? pm.Name.Trim() : $"Kod {code}");
+            var nameById = ItemName(meta.Pay, meta.PayById, mid, code).Trim();
+            if (!trCmp.Equals(liveName, methodName) && !trCmp.Equals(nameById, methodName))
+                continue;
+
+            var cnt = r.GetInt32(3);
+            var fis = r.GetInt32(4);
+            var amt = r.IsDBNull(5) ? 0 : r.GetDouble(5);
+            var lastAt = r.IsDBNull(6) ? DateTime.MinValue : r.GetDateTime(6);
+
+            byMarket.TryGetValue(market, out var cur);
+            byMarket[market] = (cur.Amt + amt, cur.Cnt + cnt, cur.Fis + fis, lastAt > cur.LastAt ? lastAt : cur.LastAt);
+        }
+
+        double totalAmt = byMarket.Values.Sum(x => x.Amt);
+        int totalCnt = byMarket.Values.Sum(x => x.Cnt);
+
+        var stores = byMarket
+            .OrderByDescending(kv => kv.Value.Amt)
+            .Select(kv =>
+            {
+                var regId = regions.RegionOf(kv.Key);
+                var regDef = regions.Regions.FirstOrDefault(x => x.Id == regId) ?? RegionCatalog.Other;
+                var v = kv.Value;
+                return new
+                {
+                    id = kv.Key,
+                    name = StoreName(meta.Branches, kv.Key),
+                    region = regId,
+                    regionName = regDef.Name,
+                    regionColor = regDef.Color,
+                    amount = R(v.Amt),
+                    count = v.Cnt,
+                    fis = v.Fis,
+                    avg = v.Cnt > 0 ? R(v.Amt / v.Cnt) : 0,
+                    share = totalAmt > 0 ? Math.Round(v.Amt / totalAmt * 100, 2) : 0,
+                    lastAt = v.LastAt == DateTime.MinValue ? null : Iso(v.LastAt)
+                };
+            })
+            .ToList();
+
+        return JsonSerializer.Serialize(new
+        {
+            method = methodName,
+            from = from.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+            to = to.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+            totalAmount = R(totalAmt),
+            totalCount = totalCnt,
+            storeCount = stores.Count,
+            stores
+        });
+    }
+
     public async Task<string?> GetDetailJsonAsync(string uuid, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(uuid)) return null;
@@ -614,6 +727,7 @@ ORDER BY id;
 SELECT id, payment_method, ISNULL(amount, 0), cek_no, created_at, payment_method_id
 FROM payments WITH (NOLOCK)
 WHERE sale_uuid = @u AND deleted_at IS NULL
+  AND ISNULL(payment_method, '') <> '27' AND ISNULL(payment_method_id, 0) <> 8
 ORDER BY id;
 
 SELECT payment_id, ISNULL(payment_amount, 0), card_no, acquirer_name, authorization_code, batch_no, transaction_no

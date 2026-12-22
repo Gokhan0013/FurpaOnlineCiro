@@ -299,6 +299,30 @@ app.MapGet("/api/receipts", async (HttpContext ctx, BulkSalesService bulk) =>
     catch (Exception ex) { app.Logger.LogError(ex, "Şube fiş listesi hatası"); return Results.Json(new { error = "Fiş listesi alınırken bir hata oluştu." }, statusCode: 500); }
 }).RequireAuthorization();
 
+// Ödeme kanalına göre şube kırılımı (Ödeme Dağılımı sayfasında satıra tıklandığında)
+app.MapGet("/api/payments/stores", async (HttpContext ctx, BulkSalesService bulk) =>
+{
+    ctx.Response.Headers.CacheControl = "no-store, no-cache";
+    var method = ctx.Request.Query["method"].ToString().Trim();
+    if (string.IsNullOrWhiteSpace(method) || method.Length > 100)
+        return Results.Json(new { error = "Ödeme tipi gerekli." }, statusCode: 400);
+
+    static bool TryDate(string? s, out DateTime d) =>
+        DateTime.TryParseExact(s, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out d);
+
+    var today = DateTime.Now.Date;
+    var from = TryDate(ctx.Request.Query["from"], out var f) ? f : today;
+    var to = TryDate(ctx.Request.Query["to"], out var t) ? t : from;
+    if (from > today) from = today;
+    if (to > today) to = today;
+    if (to < from) (from, to) = (to, from);
+    if ((to - from).TotalDays > 800) return Results.Json(new { error = "En fazla 800 günlük aralık seçilebilir." }, statusCode: 400);
+
+    try { return Results.Content(await bulk.GetPaymentStoresJsonAsync(method, from, to, ctx.RequestAborted), "application/json; charset=utf-8"); }
+    catch (OperationCanceledException) { return Results.StatusCode(499); }
+    catch (Exception ex) { app.Logger.LogError(ex, "Ödeme tipi şube detayı hatası"); return Results.Json(new { error = "Şube detayı alınırken bir hata oluştu." }, statusCode: 500); }
+}).RequireAuthorization();
+
 // En çok satan ürünler + Mikro reyon/ana grup dağılımı
 app.MapGet("/api/products", async (HttpContext ctx, ProductService products) =>
 {

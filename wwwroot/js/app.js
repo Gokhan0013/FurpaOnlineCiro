@@ -5,7 +5,7 @@ import { renderReportView } from './report.js?v=8';
 import { renderBulkView } from './bulk.js?v=7';
 import { renderProductsView } from './products.js?v=1';
 import { renderReceiptView } from './receipt.js?v=6';
-import { createAssistant } from './assistant.js?v=18';
+import { createAssistant } from './assistant.js?v=19';
 
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
@@ -35,9 +35,9 @@ const orb = new Orb($('#orb'));
 const net = new Network($('#network'));
 const cashFx = new CashFx($('#fxCanvas'));
 
-const ui = { range: null, openStores: new Set(), page: 'home', leaders: 'day', race: 'day', board: 'day', storeRegion: 'all', storeSort: { k: 'rank', dir: 1 }, regFilter: 'all', search: '' };
-const PAGES = { home: 'Ana Sayfa', race: 'Bölge Yarışı', stores: 'Mağazalar', heat: 'Isı Haritası', flow: 'Canlı Fiş Akışı', report: 'Rapor', bulk: 'Toplu Satışlar', products: 'Ürünler & Reyon', receipt: 'Fiş Göster', registers: 'Kasa Sağlığı' };
-const HERO = { home: 'Anlık Ciro', race: 'Bölgeler yarışıyor.', stores: 'Her mağaza, her an.', heat: 'Hangi saatte kim yanıyor?', flow: 'Kasalardan düşen her fiş.', report: 'Tarih aralığı raporu.', bulk: '10.000 TL ve üzeri büyük satışlar.', products: 'En çok satan ürünler ve reyon payları.', receipt: 'Şube ve fiş seçerek detay inceleyin.', registers: 'Kasaların nabzı.' };
+const ui = { range: null, openStores: new Set(), page: 'home', leaders: 'day', race: 'day', board: 'day', storeRegion: 'all', storeSort: { k: 'rank', dir: 1 }, regFilter: 'all', payDistGroup: 'all', search: '' };
+const PAGES = { home: 'Ana Sayfa', race: 'Bölge Yarışı', stores: 'Mağazalar', heat: 'Ödeme Dağılımı', flow: 'Canlı Fiş Akışı', report: 'Rapor', bulk: 'Toplu Satışlar', products: 'Ürünler & Reyon', receipt: 'Fiş Göster', registers: 'Kasa Sağlığı' };
+const HERO = { home: 'Anlık Ciro', race: 'Bölgeler yarışıyor.', stores: 'Her mağaza, her an.', heat: 'Ödeme tiplerine göre ciro dağılımı.', flow: 'Kasalardan düşen her fiş.', report: 'Tarih aralığı raporu.', bulk: '10.000 TL ve üzeri büyük satışlar.', products: 'En çok satan ürünler ve reyon payları.', receipt: 'Şube ve fiş seçerek detay inceleyin.', registers: 'Kasaların nabzı.' };
 
 // =====================================================================
 // Bağlantı (SSE + kesintisiz otomatik yoklama yedeği)
@@ -1360,27 +1360,438 @@ function storeDetailRow(s, regs) {
 }
 
 // =====================================================================
-// ISI HARİTASI
+// ÖDEME DAĞILIMI (Ödeme tiplerine göre ciro dağılımı + şube kırılımı)
 // =====================================================================
-const HEAT = [[27, 27, 36], [37, 60, 107], [31, 163, 156], [245, 197, 24], [255, 84, 104]];
-function heatColor(f) {
-  if (f <= 0) return 'rgba(255,255,255,.025)';
-  const x = Math.min(.999, f) * (HEAT.length - 1), i = Math.floor(x), k = x - i;
-  const c = HEAT[i].map((v, j) => Math.round(v + (HEAT[i + 1][j] - v) * k));
-  return `rgb(${c})`;
+const payMethodStoresCache = new Map();   // key -> { at, data, loading, error }
+const openPayMethods = new Set();
+
+function payMethodCacheKey(method, from, to) {
+  return `${method}|${from}|${to}`;
 }
+
+async function ensurePayMethodStores(method, from, to) {
+  const key = payMethodCacheKey(method, from, to);
+  const cur = payMethodStoresCache.get(key);
+  const today = liveSnap?.day || ymd(now());
+  const ttl = to >= today ? 30000 : 10 * 60000;
+  if (cur && (cur.loading || (cur.data && Date.now() - cur.at < ttl))) return;
+
+  payMethodStoresCache.set(key, { at: Date.now(), data: cur?.data || null, loading: true, error: null });
+  if (ui.page === 'heat') renderHeat();
+  try {
+    const url = `api/payments/stores?method=${encodeURIComponent(method)}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`;
+    const r = await fetch(url, { cache: 'no-store' });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    payMethodStoresCache.set(key, { at: Date.now(), data: d, loading: false, error: null });
+  } catch (e) {
+    payMethodStoresCache.set(key, { at: Date.now(), data: null, loading: false, error: e?.message || 'Şube detayı alınamadı.' });
+  }
+  if (ui.page === 'heat') renderHeat();
+}
+
+function renderPayMethodDetailRow(it, from, to) {
+  const key = payMethodCacheKey(it.name, from, to);
+  const st = payMethodStoresCache.get(key);
+  if (!st || (st.loading && !st.data)) {
+    return `<tr class="store-detail"><td colspan="7">
+      <div class="sd-wrap pd-sub-wrap" style="--c:${it.color}">
+        <div class="bk-loading"><span class="range-spin" style="display:inline-block"></span> ${F.esc(it.name)} şube kırılımı yükleniyor…</div>
+      </div></td></tr>`;
+  }
+  if (st.error && !st.data) {
+    return `<tr class="store-detail"><td colspan="7">
+      <div class="sd-wrap pd-sub-wrap" style="--c:var(--down)">
+        <small style="color:var(--down)">Şube detayı alınamadı: ${F.esc(st.error)}</small>
+      </div></td></tr>`;
+  }
+  const d = st.data;
+  const rows = d?.stores || [];
+  if (!rows.length) {
+    return `<tr class="store-detail"><td colspan="7">
+      <div class="sd-wrap pd-sub-wrap" style="--c:${it.color}">
+        <small class="mut">Bu ödeme tipi için şube verisi bulunamadı.</small>
+      </div></td></tr>`;
+  }
+  const maxAmt = Math.max(...rows.map(x => x.amount), 1);
+  const body = rows.map((s, i) => {
+    const w = Math.max(s.amount > 0 ? 3 : 0, (s.amount / maxAmt) * 100);
+    return `<tr>
+      <td class="num">${i + 1}</td>
+      <td><span class="pd-item-nm"><i style="background:${s.regionColor || '#888'}"></i><b>${F.esc(s.name)}</b> <small class="mut">(${F.esc(s.id)})</small></span></td>
+      <td><small class="mut">${F.esc(s.regionName || '—')}</small></td>
+      <td class="num">
+        <b>${F.money(s.amount)}</b>
+        <span class="pd-mini-bar"><i style="width:${w.toFixed(1)}%;background:${it.color}"></i></span>
+      </td>
+      <td class="num">%${Number(s.share || 0).toFixed(1).replace('.', ',')}</td>
+      <td class="num">${F.num(s.count)}</td>
+      <td class="num">${F.money2(s.avg)}</td>
+      <td class="num"><button type="button" class="btn-light pd-go-rc" data-store="${F.esc(s.id)}" data-method="${F.esc(it.name)}">Fişler ↗</button></td>
+    </tr>`;
+  }).join('');
+
+  return `<tr class="store-detail"><td colspan="7">
+    <div class="sd-wrap pd-sub-wrap" style="--c:${it.color}">
+      <div class="sd-head">
+        <b>${F.esc(it.name)} · Şube Dağılımı</b>
+        <span class="sd-sum">${rows.length} şube · toplam <b>${F.money(d.totalAmount)}</b> · ${F.num(d.totalCount)} işlem</span>
+      </div>
+      <div class="table-wrap pd-sub-tbl-wrap">
+        <table class="sd-tbl pd-sub-tbl">
+          <thead>
+            <tr>
+              <th class="num">#</th>
+              <th>Şube</th>
+              <th>Bölge</th>
+              <th class="num">Ciro</th>
+              <th class="num">Pay</th>
+              <th class="num">İşlem</th>
+              <th class="num">Ort. İşlem</th>
+              <th class="num"></th>
+            </tr>
+          </thead>
+          <tbody>${body}</tbody>
+        </table>
+      </div>
+    </div></td></tr>`;
+}
+
 function renderHeat() {
-  const curHour = ui.range ? -1 : Math.floor(S.slots.nowSlot / 4);
-  let h0 = 23, h1 = Math.max(curHour, 21);
-  S.stores.forEach(s => s.hourly.forEach((v, h) => { if (v > 0) { h0 = Math.min(h0, h); h1 = Math.max(h1, h); } }));
-  h0 = Math.min(h0, 8);
-  const max = Math.max(...S.stores.flatMap(s => s.hourly), 1);
-  const hours = []; for (let h = h0; h <= h1; h++) hours.push(h);
-  const rows = [...S.stores].sort((a, b) => b.ciro - a.ciro);
-  $('#heat').innerHTML = `<table><thead><tr><th></th>${hours.map(h => `<th>${String(h).padStart(2, '0')}</th>`).join('')}<th>Toplam</th></tr></thead><tbody>
-    ${rows.map(s => `<tr><td class="n" title="${F.esc(s.name)}"><i style="display:inline-block;width:7px;height:7px;border-radius:50%;background:${regionColor(s.region)};margin-right:6px"></i>${F.esc(s.name)}</td>
-      ${hours.map(h => `<td class="c ${h === curHour ? 'now' : ''}" data-s="${F.esc(s.id)}" data-h="${h}" style="background:${heatColor(Math.sqrt(s.hourly[h] / max))}"></td>`).join('')}
-      <td class="t">${F.moneyShort(s.ciro)}</td></tr>`).join('')}</tbody></table>`;
+  const box = $('#payDistBody');
+  if (!box || !S) return;
+
+  const curDay = liveSnap?.day || ymd(now());
+  const from = ui.range ? ui.range.from : curDay;
+  const to = ui.range ? ui.range.to : curDay;
+
+  const groups = [...(S.payments || [])]
+    .filter(g => g.amount > 0 || g.count > 0)
+    .sort((a, b) => b.amount - a.amount);
+  const totalAmt = groups.reduce((a, g) => a + g.amount, 0);
+  const totalCnt = groups.reduce((a, g) => a + g.count, 0);
+  const avgTx = totalCnt > 0 ? totalAmt / totalCnt : 0;
+
+  if (!groups.length || totalAmt <= 0) {
+    box.innerHTML = `<div class="card panel rp-empty">
+      <h2>Ödeme verisi henüz oluşmadı</h2>
+      <p>Seçili dönem için ödeme dağılımı satışlar geldikçe burada canlı olarak görüntülenecektir.</p>
+    </div>`;
+    return;
+  }
+
+  const allItems = [];
+  groups.forEach(g => {
+    (g.items || []).forEach(it => {
+      if (it.amount > 0 || it.count > 0) {
+        allItems.push({ ...it, groupKey: g.key, groupName: g.name, color: PAY_COLORS[g.key] || '#888' });
+      }
+    });
+  });
+  allItems.sort((a, b) => b.amount - a.amount);
+
+  const activeGroup = ui.payDistGroup || 'all';
+  const filteredItems = activeGroup === 'all' ? allItems : allItems.filter(it => it.groupKey === activeGroup);
+  const leader = groups[0];
+  const leaderPct = totalAmt > 0 ? (leader.amount / totalAmt) * 100 : 0;
+  const kartAmt = groups.find(g => g.key === 'kart')?.amount || 0;
+  const nakitAmt = groups.find(g => g.key === 'nakit')?.amount || 0;
+  const otherAmt = Math.max(0, totalAmt - kartAmt - nakitAmt);
+  const kartPct = (kartAmt / totalAmt) * 100;
+  const nakitPct = (nakitAmt / totalAmt) * 100;
+  const otherPct = Math.max(0, 100 - kartPct - nakitPct);
+
+  // Modern ışıklı SVG Donut dilimleri (gradyan + dış ince halka + hover önizleme)
+  const R = 96, C = 2 * Math.PI * R;
+  const defs = groups.map((g, i) => {
+    const col = PAY_COLORS[g.key] || '#888';
+    return `<linearGradient id="pdg${i}" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="${col}" stop-opacity="1" />
+      <stop offset="100%" stop-color="${col}" stop-opacity="0.68" />
+    </linearGradient>`;
+  }).join('');
+
+  let offset = 0;
+  const slices = groups.map((g, i) => {
+    const share = g.amount / totalAmt;
+    const gap = groups.length > 1 ? 4.5 : 0;
+    const len = Math.max(2, share * C - gap);
+    const col = PAY_COLORS[g.key] || '#888';
+    const isSel = activeGroup === g.key;
+    const isDim = activeGroup !== 'all' && !isSel;
+    const pctStr = `%${(share * 100).toFixed(1).replace('.', ',')}`;
+    const el = `<circle class="pd-slice${isSel ? ' sel' : ''}${isDim ? ' dim' : ''}"
+      data-g="${F.esc(g.key)}" data-lbl="${F.esc(g.name)}" data-val="${F.esc(F.moneyShort(g.amount))}"
+      data-sub="${F.esc(`${pctStr} · ${F.num(g.count)} işlem`)}" data-col="${col}"
+      cx="130" cy="130" r="${R}" fill="none" stroke="url(#pdg${i})" stroke-width="${isSel ? 26 : 20}"
+      stroke-dasharray="${len.toFixed(2)} ${(C - len).toFixed(2)}"
+      stroke-dashoffset="${(-offset).toFixed(2)}" stroke-linecap="round" />`;
+    offset += share * C;
+    return el;
+  }).join('');
+
+  const selGrp = activeGroup === 'all' ? null : groups.find(g => g.key === activeGroup);
+  const accentCol = selGrp ? (PAY_COLORS[selGrp.key] || '#3fa3ff') : (PAY_COLORS[leader.key] || '#3fa3ff');
+  const centerLbl = selGrp ? selGrp.name : 'Toplam Tahsilat';
+  const centerVal = selGrp ? F.moneyShort(selGrp.amount) : F.moneyShort(totalAmt);
+  const centerSub = selGrp
+    ? `%${((selGrp.amount / totalAmt) * 100).toFixed(1).replace('.', ',')} · ${F.num(selGrp.count)} işlem`
+    : `${F.num(totalCnt)} işlem`;
+
+  const periodTxt = ui.range ? rangeLabel() : 'Bugün (Canlı)';
+
+  const kpiHtml = `<div class="pd-kpis">
+    <div class="card pd-kpi" style="--c:var(--acc)">
+      <span class="pd-kpi-lbl">Toplam Tahsilat</span>
+      <strong class="pd-kpi-val">${F.money(totalAmt)}</strong>
+      <small>${F.num(totalCnt)} ödeme işlemi · ${F.esc(periodTxt)}</small>
+    </div>
+    <div class="card pd-kpi" style="--c:${PAY_COLORS[leader.key] || '#3fa3ff'}">
+      <span class="pd-kpi-lbl">Lider Ödeme Grubu</span>
+      <strong class="pd-kpi-val">${F.esc(leader.name)}</strong>
+      <small>${F.money(leader.amount)} · <b>%${leaderPct.toFixed(1).replace('.', ',')}</b> pay</small>
+    </div>
+    <div class="card pd-kpi" style="--c:#3fa3ff">
+      <span class="pd-kpi-lbl">Kart / Nakit / Diğer Oranı</span>
+      <div class="pd-split-bar" title="Kart %${kartPct.toFixed(1)} · Nakit %${nakitPct.toFixed(1)} · Diğer %${otherPct.toFixed(1)}">
+        <i style="width:${kartPct.toFixed(2)}%;background:${PAY_COLORS.kart || '#3fa3ff'}"></i>
+        <i style="width:${nakitPct.toFixed(2)}%;background:${PAY_COLORS.nakit || '#2ed573'}"></i>
+        <i style="width:${otherPct.toFixed(2)}%;background:${PAY_COLORS.yemek || '#f5c518'}"></i>
+      </div>
+      <small>Kart <b>%${kartPct.toFixed(1).replace('.', ',')}</b> · Nakit <b>%${nakitPct.toFixed(1).replace('.', ',')}</b> · Diğer <b>%${otherPct.toFixed(1).replace('.', ',')}</b></small>
+    </div>
+    <div class="card pd-kpi" style="--c:#a78bfa">
+      <span class="pd-kpi-lbl">Ort. Ödeme Tutarı</span>
+      <strong class="pd-kpi-val">${F.money2(avgTx)}</strong>
+      <small>${allItems.length} aktif ödeme kanalı · ${groups.length} ana grup</small>
+    </div>
+  </div>`;
+
+  const GRP_ICO = {
+    kart: '<svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2.5"/><path d="M2 10h20M6 15h4"/></svg>',
+    nakit: '<svg viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><circle cx="12" cy="12" r="2.8"/><path d="M6 10v4M18 10v4"/></svg>',
+    yemek: '<svg viewBox="0 0 24 24"><path d="M4 3v7a3 3 0 0 0 6 0V3M7 3v18M15 3v9a2 2 0 0 0 2 2h1v7M18 3v11"/></svg>',
+    furpa: '<svg viewBox="0 0 24 24"><polygon points="12 2 15.1 8.3 22 9.3 17 14.1 18.2 21 12 17.7 5.8 21 7 14.1 2 9.3 8.9 8.3 12 2"/></svg>',
+    online: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18"/></svg>',
+    diger: '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg>'
+  };
+
+  const stackBar = groups.map(g => {
+    const col = PAY_COLORS[g.key] || '#888';
+    const pct = (g.amount / totalAmt) * 100;
+    return `<i style="width:${Math.max(1.2, pct).toFixed(2)}%;background:${col}" title="${F.esc(g.name)}: ${F.money(g.amount)} (%${pct.toFixed(1).replace('.', ',')})"></i>`;
+  }).join('');
+
+  const groupCards = groups.map((g, idx) => {
+    const col = PAY_COLORS[g.key] || '#888';
+    const pct = (g.amount / totalAmt) * 100;
+    const avg = g.count > 0 ? g.amount / g.count : 0;
+    const onCls = activeGroup === g.key ? ' on' : '';
+    const subItems = (g.items || []).filter(i => i.amount > 0).sort((a, b) => b.amount - a.amount);
+    const topSub = subItems[0];
+    const subInfo = subItems.length > 1 && topSub
+      ? `Lider: <b>${F.esc(topSub.name)}</b> · ${subItems.length} kanal`
+      : (topSub ? F.esc(topSub.name) : `${F.num(g.count)} işlem`);
+    return `<div class="pd-grp-card${onCls}${idx === 0 ? ' lead' : ''}" data-g="${F.esc(g.key)}" style="--c:${col}">
+      <div class="pd-grp-glow"></div>
+      <div class="pd-grp-top">
+        <span class="pd-grp-name"><span class="pd-grp-ico">${GRP_ICO[g.key] || GRP_ICO.diger}</span>${F.esc(g.name)}</span>
+        <span class="pd-grp-pct">%${pct.toFixed(1).replace('.', ',')}</span>
+      </div>
+      <div class="pd-grp-amt">${F.money(g.amount)}</div>
+      <div class="pd-bar"><i style="width:${Math.max(2, pct).toFixed(2)}%;background:${col}"></i></div>
+      <div class="pd-grp-meta">
+        <span><b>${F.num(g.count)}</b> işlem</span>
+        <span>Ort. <b>${F.money2(avg)}</b></span>
+      </div>
+      <div class="pd-grp-sub">${subInfo}</div>
+    </div>`;
+  }).join('');
+
+  const digitalAmt = Math.max(0, totalAmt - nakitAmt);
+  const digitalPct = (digitalAmt / totalAmt) * 100;
+  const topAvgGrp = [...groups].filter(g => g.count > 0).sort((a, b) => (b.amount / b.count) - (a.amount / a.count))[0];
+  const topAvgVal = topAvgGrp ? topAvgGrp.amount / topAvgGrp.count : 0;
+
+  const legendPills = groups.map(g => {
+    const col = PAY_COLORS[g.key] || '#888';
+    const pct = (g.amount / totalAmt) * 100;
+    const pctStr = `%${pct.toFixed(1).replace('.', ',')}`;
+    return `<button type="button" class="pd-leg-pill${activeGroup === g.key ? ' on' : ''}"
+      data-g="${F.esc(g.key)}" data-lbl="${F.esc(g.name)}" data-val="${F.esc(F.moneyShort(g.amount))}"
+      data-sub="${F.esc(`${pctStr} · ${F.num(g.count)} işlem`)}" data-col="${col}" style="--c:${col}">
+      <span class="pd-leg-l"><i></i><span>${F.esc(g.name)}</span></span>
+      <span class="pd-leg-r"><b>${pctStr}</b><small>${F.moneyShort(g.amount)}</small></span>
+    </button>`;
+  }).join('');
+
+  const filterPills = `<button type="button" class="${activeGroup === 'all' ? 'on' : ''}" data-g="all">Tümü (${allItems.length})</button>`
+    + groups.map(g => {
+      const cnt = (g.items || []).filter(i => i.amount > 0 || i.count > 0).length;
+      return `<button type="button" class="${activeGroup === g.key ? 'on' : ''}" data-g="${F.esc(g.key)}">${F.esc(g.name)} (${cnt})</button>`;
+    }).join('');
+
+  const maxItemAmt = Math.max(...filteredItems.map(x => x.amount), 1);
+  const itemRows = filteredItems.map((it, idx) => {
+    const share = totalAmt > 0 ? (it.amount / totalAmt) * 100 : 0;
+    const avg = it.count > 0 ? it.amount / it.count : 0;
+    const w = Math.max(it.amount > 0 ? 3 : 0, (it.amount / maxItemAmt) * 100);
+    const isOpen = openPayMethods.has(it.name);
+    const row = `<tr class="pd-item-row${isOpen ? ' open' : ''}" data-method="${F.esc(it.name)}">
+      <td class="num"><span class="pd-chev">${isOpen ? '▾' : '▸'}</span> ${idx + 1}</td>
+      <td><span class="pd-item-nm"><i style="background:${it.color}"></i><b>${F.esc(it.name)}</b></span></td>
+      <td><span class="pd-grp-tag" style="--c:${it.color}">${F.esc(it.groupName)}</span></td>
+      <td class="num">
+        <b>${F.money(it.amount)}</b>
+        <span class="pd-mini-bar"><i style="width:${w.toFixed(1)}%;background:${it.color}"></i></span>
+      </td>
+      <td class="num"><b>%${share.toFixed(2).replace('.', ',')}</b></td>
+      <td class="num">${F.num(it.count)}</td>
+      <td class="num">${F.money2(avg)}</td>
+    </tr>`;
+    return isOpen ? row + renderPayMethodDetailRow(it, from, to) : row;
+  }).join('');
+
+  box.innerHTML = `${kpiHtml}
+    <div class="pd-grid">
+      <div class="card panel pd-donut-card" style="--glow:${accentCol}">
+        <div class="panel-head">
+          <h2>Ödeme Payları <small>dilime tıklayarak filtreleyin</small></h2>
+          ${activeGroup !== 'all' ? `<button type="button" class="btn-light pd-reset" id="pdReset">Tümü</button>` : ''}
+        </div>
+        <div class="pd-donut-wrap">
+          <div class="pd-donut-aura"></div>
+          <svg class="pd-donut" viewBox="0 0 260 260" role="img" aria-label="Ödeme Dağılımı">
+            <defs>
+              ${defs}
+              <radialGradient id="pdCore" cx="50%" cy="35%" r="65%">
+                <stop offset="0%" stop-color="rgba(255,255,255,0.07)" />
+                <stop offset="100%" stop-color="rgba(10,12,20,0.65)" />
+              </radialGradient>
+              <filter id="pdGlow" x="-20%" y="-20%" width="140%" height="140%">
+                <feGaussianBlur stdDeviation="3.5" result="b" />
+                <feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge>
+              </filter>
+            </defs>
+            <circle cx="130" cy="130" r="114" fill="none" stroke="rgba(255,255,255,.06)" stroke-width="1" stroke-dasharray="2 6" />
+            <circle cx="130" cy="130" r="${R}" fill="none" stroke="rgba(255,255,255,.05)" stroke-width="20" />
+            <circle cx="130" cy="130" r="72" fill="url(#pdCore)" stroke="rgba(255,255,255,.08)" stroke-width="1" />
+            <g transform="rotate(-90 130 130)" filter="url(#pdGlow)">${slices}</g>
+          </svg>
+          <div class="pd-donut-center">
+            <span class="pd-center-dot" id="pdCenterDot" style="background:${accentCol};box-shadow:0 0 10px ${accentCol}"></span>
+            <small id="pdCenterLbl">${F.esc(centerLbl)}</small>
+            <strong id="pdCenterVal">${F.esc(centerVal)}</strong>
+            <span id="pdCenterSub">${F.esc(centerSub)}</span>
+          </div>
+        </div>
+        <div class="pd-legend">${legendPills}</div>
+      </div>
+      <div class="card panel pd-groups-card">
+        <div class="panel-head">
+          <h2>Ana Ödeme Grupları <small>${F.esc(periodTxt)}</small></h2>
+          <span class="pd-live-tag">${ui.range ? 'Dönem Özeti' : '<i></i>Canlı Akış'}</span>
+        </div>
+        <div class="pd-stack-bar">${stackBar}</div>
+        <div class="pd-groups">${groupCards}</div>
+        <div class="pd-exec-foot">
+          <div class="pd-exec-stat">
+            <span>Dijital / Nakit Dışı Pay</span>
+            <b>%${digitalPct.toFixed(1).replace('.', ',')} <small>(${F.moneyShort(digitalAmt)})</small></b>
+          </div>
+          <div class="pd-exec-stat">
+            <span>Nakit Payı</span>
+            <b>%${nakitPct.toFixed(1).replace('.', ',')} <small>(${F.moneyShort(nakitAmt)})</small></b>
+          </div>
+          ${topAvgGrp ? `<div class="pd-exec-stat">
+            <span>En Yüksek Ort. Sepet</span>
+            <b>${F.esc(topAvgGrp.name)} <small>(${F.money2(topAvgVal)})</small></b>
+          </div>` : ''}
+        </div>
+      </div>
+    </div>
+    <div class="card panel pd-table-card">
+      <div class="panel-head">
+        <h2>Ödeme Kanalları Detayı <small>${filteredItems.length} kanal · şube detayı için satıra tıklayın</small></h2>
+        <div class="seg pd-seg" id="pdSeg">${filterPills}</div>
+      </div>
+      <div class="table-wrap">
+        <table class="tbl pd-tbl">
+          <thead>
+            <tr>
+              <th class="num">#</th>
+              <th>Ödeme Yöntemi</th>
+              <th>Grup</th>
+              <th class="num">Ciro</th>
+              <th class="num">Toplam Pay</th>
+              <th class="num">İşlem Adedi</th>
+              <th class="num">Ort. İşlem</th>
+            </tr>
+          </thead>
+          <tbody>${itemRows}</tbody>
+        </table>
+      </div>
+    </div>`;
+
+  const toggleGroup = g => {
+    ui.payDistGroup = (g === 'all' || ui.payDistGroup === g) ? 'all' : g;
+    renderHeat();
+  };
+
+  box.querySelector('#pdReset')?.addEventListener('click', () => toggleGroup('all'));
+  box.querySelector('#pdSeg')?.addEventListener('click', e => {
+    const b = e.target.closest('button[data-g]');
+    if (b) { ui.payDistGroup = b.dataset.g; renderHeat(); }
+  });
+  box.querySelectorAll('.pd-grp-card, .pd-leg-pill, .pd-slice').forEach(el => {
+    el.addEventListener('click', () => toggleGroup(el.dataset.g));
+  });
+
+  // Dilim veya etiket üzerine gelindiğinde merkez göstergeyi canlı önizle
+  const cLbl = box.querySelector('#pdCenterLbl');
+  const cVal = box.querySelector('#pdCenterVal');
+  const cSub = box.querySelector('#pdCenterSub');
+  const cDot = box.querySelector('#pdCenterDot');
+  const dCard = box.querySelector('.pd-donut-card');
+  const setCenter = (lbl, val, sub, col) => {
+    if (cLbl) cLbl.textContent = lbl;
+    if (cVal) cVal.textContent = val;
+    if (cSub) cSub.textContent = sub;
+    if (cDot && col) { cDot.style.background = col; cDot.style.boxShadow = `0 0 10px ${col}`; }
+    if (dCard && col) dCard.style.setProperty('--glow', col);
+  };
+  box.querySelectorAll('.pd-slice, .pd-leg-pill').forEach(el => {
+    el.addEventListener('mouseenter', () => {
+      if (el.dataset.lbl) setCenter(el.dataset.lbl, el.dataset.val, el.dataset.sub, el.dataset.col);
+    });
+    el.addEventListener('mouseleave', () => setCenter(centerLbl, centerVal, centerSub, accentCol));
+  });
+  box.querySelector('.pd-tbl tbody')?.addEventListener('click', e => {
+    const goBtn = e.target.closest('button.pd-go-rc');
+    if (goBtn) {
+      e.stopPropagation();
+      receiptUi.market = goBtn.dataset.store || '';
+      receiptUi.date = to;
+      receiptUi.pay = 'all';
+      receiptUi.paySummary = [];
+      receiptUi.query = '';
+      go('receipt');
+      fetchStoreReceipts();
+      return;
+    }
+    const row = e.target.closest('tr.pd-item-row');
+    if (!row) return;
+    const method = row.dataset.method;
+    if (!method) return;
+    if (openPayMethods.has(method)) {
+      openPayMethods.delete(method);
+      renderHeat();
+    } else {
+      openPayMethods.add(method);
+      renderHeat();
+      ensurePayMethodStores(method, from, to);
+    }
+  });
 }
 
 // =====================================================================
@@ -1589,15 +2000,6 @@ $('#storesTable thead').addEventListener('click', e => {
   ui.storeSort = { k, dir: ui.storeSort.k === k ? -ui.storeSort.dir : (['name', 'region', 'rank'].includes(k) ? 1 : -1) };
   renderStores();
 });
-
-$('#heat').addEventListener('mousemove', e => {
-  const td = e.target.closest('td.c');
-  if (!td || !S) return hideTip();
-  const s = S.stores.find(x => x.id === td.dataset.s);
-  const h = +td.dataset.h;
-  if (s) showTip(`<h4>${F.esc(s.name)}</h4><div class="tr"><span>${String(h).padStart(2, '0')}:00 – ${String(h + 1).padStart(2, '0')}:00</span><b>${F.money(s.hourly[h])}</b></div>`, e.clientX, e.clientY);
-});
-$('#heat').addEventListener('mouseleave', hideTip);
 
 // Arama
 const search = $('#search'), results = $('#searchResults');

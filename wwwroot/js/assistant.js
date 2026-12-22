@@ -552,7 +552,7 @@ export function createAssistant(ctx) {
     [/ana\s?sayfa|anasayfa/, 'home', 'Ana Sayfa'],
     [/bölge yarış|bolge yaris/, 'race', 'Bölge Yarışı'],
     [/mağazalar|magazalar/, 'stores', 'Mağazalar'],
-    [/ısı|isi harita/, 'heat', 'Isı Haritası'],
+    [/ödeme dağıl|odeme dagil|ödeme tip|odeme tip|ısı|isi harita/, 'heat', 'Ödeme Dağılımı'],
     [/fiş akış|fis akis|canlı fiş/, 'flow', 'Canlı Fiş Akışı'],
     [/rapor/, 'report', 'Rapor'],
     [/toplu/, 'bulk', 'Toplu Satışlar'],

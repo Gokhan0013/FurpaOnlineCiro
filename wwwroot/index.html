@@ -7,7 +7,7 @@
   <meta name="theme-color" content="#0b0b10" />
   <title>FURPA Online · Canlı Ciro</title>
   <link rel="icon" href="img/furpa-logo.png" />
-  <link rel="stylesheet" href="css/app.css?v=70" />
+  <link rel="stylesheet" href="css/app.css?v=76" />
 </head>
 
 <body>
@@ -49,14 +49,10 @@
           </a>
           <a class="nav-item" data-page="heat">
             <span class="nav-ico"><svg viewBox="0 0 24 24">
-                <rect x="3" y="3" width="5" height="5" rx="1" />
-                <rect x="10" y="3" width="5" height="5" rx="1" />
-                <rect x="17" y="3" width="4" height="5" rx="1" />
-                <rect x="3" y="10" width="5" height="5" rx="1" />
-                <rect x="10" y="10" width="5" height="5" rx="1" />
-                <rect x="3" y="17" width="5" height="4" rx="1" />
+                <rect x="2" y="5" width="20" height="14" rx="2.5" />
+                <path d="M2 10h20M6 15h4M14 15h4" />
               </svg></span>
-            <span class="nav-txt">Isı Haritası</span>
+            <span class="nav-txt">Ödeme Dağılımı</span>
           </a>
           <a class="nav-item" data-page="flow">
             <span class="nav-ico"><svg viewBox="0 0 24 24">
@@ -340,15 +336,9 @@
         </div>
       </section>
 
-      <!-- ======================== PAGE: HEAT -->
+      <!-- ======================== PAGE: PAYMENT DISTRIBUTION -->
       <section class="page" data-page="heat">
-        <div class="card panel">
-          <div class="panel-head">
-            <h2>Isı Haritası <small>mağaza × saat ciro yoğunluğu</small></h2>
-            <div class="heat-scale"><span>az</span><i></i><span>çok</span></div>
-          </div>
-          <div class="heat" id="heat"></div>
-        </div>
+        <div id="payDistBody"></div>
       </section>
 
       <!-- ======================== PAGE: FLOW -->
@@ -515,7 +505,7 @@
     </form>
   </div>
 
-  <script type="module" src="js/app.js?v=95"></script>
+  <script type="module" src="js/app.js?v=99"></script>
 </body>
 
 </html>

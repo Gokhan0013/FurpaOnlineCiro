@@ -85,8 +85,9 @@ GROUP BY r.market_id, ISNULL(r.kasano, '');
 
 SELECT p.payment_method, COUNT(*), SUM(p.amount)
 FROM received_sales r WITH (NOLOCK)
-JOIN payments p WITH (NOLOCK) ON p.sale_uuid = r.uuid
+JOIN payments p WITH (NOLOCK) ON p.sale_uuid = r.uuid AND p.deleted_at IS NULL
 WHERE r.id BETWEEN @start AND @max AND {SaleFilter} AND r.status = '4'
+  AND ISNULL(p.payment_method, '') <> '27' AND ISNULL(p.payment_method_id, 0) <> 8
 GROUP BY p.payment_method;
 
 SELECT TOP 60 r.id, r.market_id, r.kasano, r.total_price, r.created_at, r.receipt_number,
@@ -153,8 +154,9 @@ GROUP BY r.market_id, ISNULL(r.kasano, '');
 
 SELECT p.payment_method, COUNT(*), SUM(p.amount)
 FROM received_sales r WITH (NOLOCK)
-JOIN payments p WITH (NOLOCK) ON p.sale_uuid = r.uuid
+JOIN payments p WITH (NOLOCK) ON p.sale_uuid = r.uuid AND p.deleted_at IS NULL
 WHERE r.id BETWEEN @start AND @end AND {SaleFilter} AND r.status = '4'
+  AND ISNULL(p.payment_method, '') <> '27' AND ISNULL(p.payment_method_id, 0) <> 8
 GROUP BY p.payment_method;
 
 SELECT TOP 60 r.id, r.market_id, r.kasano, r.total_price, r.created_at, r.receipt_number,
@@ -274,7 +276,9 @@ ORDER BY r.id;";
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 SELECT p.sale_uuid, p.payment_method, p.amount
 FROM payments p WITH (NOLOCK)
-WHERE p.sale_uuid IN (SELECT CAST(value AS varchar(64)) FROM STRING_SPLIT(@uuids, ',')) AND p.deleted_at IS NULL;";
+WHERE p.sale_uuid IN (SELECT CAST(value AS varchar(64)) FROM STRING_SPLIT(@uuids, ','))
+  AND p.deleted_at IS NULL
+  AND ISNULL(p.payment_method, '') <> '27' AND ISNULL(p.payment_method_id, 0) <> 8;";
         await using var c = await OpenAsync(ct);
         await using var cmd = Cmd(c, sql, 30);
         cmd.Parameters.Add("@uuids", SqlDbType.VarChar, -1).Value = string.Join(',', uuids);
