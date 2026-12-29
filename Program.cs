@@ -31,6 +31,8 @@ builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationSc
     .AddCookie(opt =>
     {
         opt.Cookie.Name = "FurpaOnline.Auth";
+        opt.Cookie.Path = "/";
+        opt.Cookie.IsEssential = true;
         opt.Cookie.HttpOnly = true;
         opt.Cookie.SameSite = SameSiteMode.Lax;
         opt.Cookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
@@ -421,50 +423,66 @@ app.MapPost("/api/login", async (HttpContext ctx) =>
         return Results.Json(new { error = "E-posta ve şifre gerekli." }, statusCode: 400);
 
     var email = req.Email.Trim();
-    try
+    static bool HasExplicitFail(string body)
     {
-        using var resp = await loginHttp.PostAsJsonAsync(
-            "https://ciro.furpa.com.tr:5025/api/Authentication/giris",
-            new { userName = email, password = req.Password },
-            ctx.RequestAborted);
-
-        var body = await resp.Content.ReadAsStringAsync(ctx.RequestAborted);
-        static string? ExtractToken(JsonElement el)
+        if (string.IsNullOrWhiteSpace(body)) return false;
+        try
         {
-            if (el.ValueKind != JsonValueKind.Object) return null;
-            foreach (var p in el.EnumerateObject())
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object)
             {
-                if ((p.Name.Equals("accessToken", StringComparison.OrdinalIgnoreCase)
-                     || p.Name.Equals("token", StringComparison.OrdinalIgnoreCase))
-                    && p.Value.ValueKind == JsonValueKind.String)
+                foreach (var p in doc.RootElement.EnumerateObject())
                 {
-                    var v = p.Value.GetString();
-                    if (!string.IsNullOrWhiteSpace(v)) return v;
-                }
-                if (p.Name.Equals("data", StringComparison.OrdinalIgnoreCase) && p.Value.ValueKind == JsonValueKind.Object)
-                {
-                    var nested = ExtractToken(p.Value);
-                    if (!string.IsNullOrWhiteSpace(nested)) return nested;
+                    if ((p.Name.Equals("success", StringComparison.OrdinalIgnoreCase)
+                         || p.Name.Equals("isSuccess", StringComparison.OrdinalIgnoreCase)
+                         || p.Name.Equals("ok", StringComparison.OrdinalIgnoreCase))
+                        && p.Value.ValueKind == JsonValueKind.False)
+                        return true;
                 }
             }
-            return null;
+        }
+        catch { }
+        return false;
+    }
+
+    try
+    {
+        bool ok = false;
+        int lastStatus = 401;
+
+        // 1) Öncelik: HTTPS 5025 Authentication/giris (userName + password)
+        using (var resp1 = await loginHttp.PostAsJsonAsync(
+            "https://ciro.furpa.com.tr:5025/api/Authentication/giris",
+            new { userName = email, password = req.Password },
+            ctx.RequestAborted))
+        {
+            lastStatus = (int)resp1.StatusCode;
+            var body1 = await resp1.Content.ReadAsStringAsync(ctx.RequestAborted);
+            ok = resp1.IsSuccessStatusCode && !HasExplicitFail(body1);
         }
 
-        string? accessToken = null;
-        if (resp.IsSuccessStatusCode && !string.IsNullOrWhiteSpace(body))
+        // 2) Yedek: HTTP 5026 api/v3/kullanici/login (email + password)
+        if (!ok)
         {
             try
             {
-                using var doc = JsonDocument.Parse(body);
-                accessToken = ExtractToken(doc.RootElement);
+                using var resp2 = await loginHttp.PostAsJsonAsync(
+                    "http://ciro.furpa.com.tr:5026/api/v3/kullanici/login",
+                    new { email, password = req.Password },
+                    ctx.RequestAborted);
+                lastStatus = (int)resp2.StatusCode;
+                var body2 = await resp2.Content.ReadAsStringAsync(ctx.RequestAborted);
+                ok = resp2.IsSuccessStatusCode && !HasExplicitFail(body2);
             }
-            catch { }
+            catch (Exception ex2) when (ex2 is not OperationCanceledException)
+            {
+                app.Logger.LogWarning(ex2, "Yedek giriş servisi (5026) erişilemedi");
+            }
         }
 
-        if (!resp.IsSuccessStatusCode || string.IsNullOrWhiteSpace(accessToken))
+        if (!ok)
         {
-            if (resp.IsSuccessStatusCode)
-                app.Logger.LogWarning("Giriş servisi 200 döndü ancak accessToken alanı bulunamadı.");
+            app.Logger.LogWarning("Giriş reddedildi: user={User}, lastStatus={Status}", email, lastStatus);
             return Results.Json(new { error = "E-posta veya şifre hatalı." }, statusCode: 401);
         }
 

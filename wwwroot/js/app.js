@@ -2232,7 +2232,7 @@ async function checkServerSession() {
   // Eski tarayıcı token kalıntılarını temizle; oturum artık sunucu HttpOnly çerezinde tutulur
   try { sessionStorage.removeItem(AUTH_KEY); localStorage.removeItem(AUTH_KEY); } catch { }
   try {
-    const resp = await fetch('api/auth/me', { cache: 'no-store' });
+    const resp = await fetch('api/auth/me', { cache: 'no-store', credentials: 'same-origin' });
     if (!resp.ok) return false;
     const data = await resp.json();
     return !!data?.authenticated;
@@ -2247,6 +2247,7 @@ async function verifyLogin(email, password, remember) {
   }
   const resp = await fetch('api/login', {
     method: 'POST',
+    credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ email, password, remember: !!remember })
   });
@@ -2255,10 +2256,8 @@ async function verifyLogin(email, password, remember) {
   if (!resp.ok || (!data?.ok && !data?.accessToken)) {
     const rawMsg = String(data?.error || data?.message || data?.detail || data?.title || '').trim();
     const isAuthFail = resp.status === 400 || resp.status === 401 || resp.status === 403 || /^failed$/i.test(rawMsg);
-    return {
-      ok: false,
-      error: isAuthFail || !rawMsg ? 'Hatalı kullanıcı adı ya da şifre.' : rawMsg
-    };
+    const msg = isAuthFail || !rawMsg ? `Hatalı kullanıcı adı ya da şifre. (${resp.status})` : `${rawMsg} (${resp.status})`;
+    return { ok: false, error: msg };
   }
   return {
     ok: true,
