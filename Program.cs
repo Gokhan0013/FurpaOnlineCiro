@@ -424,8 +424,8 @@ app.MapPost("/api/login", async (HttpContext ctx) =>
     try
     {
         using var resp = await loginHttp.PostAsJsonAsync(
-            "https://ciro.furpa.com.tr:5025/api/v3/kullanici/login",
-            new { email, password = req.Password },
+            "https://ciro.furpa.com.tr:5025/api/Authentication/giris",
+            new { userName = email, password = req.Password },
             ctx.RequestAborted);
 
         var body = await resp.Content.ReadAsStringAsync(ctx.RequestAborted);
