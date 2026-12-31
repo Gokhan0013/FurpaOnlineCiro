@@ -1314,6 +1314,60 @@ function renderStores() {
   $('#storesSub').textContent = `${rows.length} mağaza · ${F.money(sum)}${ui.range ? ' · ' + rangeLabel() : ''}`;
 }
 
+function exportStoresExcel() {
+  if (!S?.stores?.length) return;
+  const q = ui.search.trim().toLocaleLowerCase('tr-TR');
+  let rows = S.stores.map(s => ({ ...s, sepet: s.fis ? s.ciro / s.fis : 0 }))
+    .filter(s => ui.storeRegion === 'all' || s.region === ui.storeRegion)
+    .filter(s => !q || s.name.toLocaleLowerCase('tr-TR').includes(q) || s.id.includes(q));
+  const { k, dir } = ui.storeSort;
+  rows.sort((a, b) => {
+    const x = a[k] ?? '', y = b[k] ?? '';
+    return (typeof x === 'string' ? x.localeCompare(y, 'tr') : x - y) * dir;
+  });
+
+  const cell = v => {
+    const s = String(v ?? '').replace(/"/g, '""');
+    return /[;"\r\n]/.test(s) ? `"${s}"` : s;
+  };
+  const num2 = v => (Number(v) || 0).toFixed(2).replace('.', ',');
+
+  const lines = [
+    ['Sıra', 'Şube Kodu', 'Mağaza', 'Bölge', 'Ciro (TL)', 'Fiş', 'Sepet Ort. (TL)'].join(';')
+  ];
+  let totCiro = 0, totFis = 0;
+  rows.forEach(s => {
+    totCiro += s.ciro || 0;
+    totFis += s.fis || 0;
+    lines.push([
+      s.rank,
+      cell(s.id),
+      cell(s.name),
+      cell(regionName(s.region)),
+      num2(s.ciro),
+      s.fis || 0,
+      num2(s.sepet)
+    ].join(';'));
+  });
+  lines.push([
+    '',
+    '',
+    `TOPLAM (${rows.length} mağaza)`,
+    '',
+    num2(totCiro),
+    totFis,
+    num2(totFis ? totCiro / totFis : 0)
+  ].join(';'));
+
+  const period = ui.range ? `${ui.range.from}_${ui.range.to}` : (S.day || ymd(now()));
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' }));
+  a.download = `FURPA_Magazalar_${period}.csv`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+}
+$('#btnStoresExcel')?.addEventListener('click', exportStoresExcel);
+
 const REG_STATE = {
   ok: ['Online', 'son 15 dk içinde fiş kesti'],
   warn: ['Hareketsiz', '15–45 dk fiş kesmedi'],
@@ -1364,6 +1418,8 @@ function storeDetailRow(s, regs) {
 // =====================================================================
 const payMethodStoresCache = new Map();   // key -> { at, data, loading, error }
 const openPayMethods = new Set();
+let paySubSort = { k: 'amount', dir: -1 };
+let lastPayDistRenderAt = 0;
 
 function payMethodCacheKey(method, from, to) {
   return `${method}|${from}|${to}`;
@@ -1377,7 +1433,7 @@ async function ensurePayMethodStores(method, from, to) {
   if (cur && (cur.loading || (cur.data && Date.now() - cur.at < ttl))) return;
 
   payMethodStoresCache.set(key, { at: Date.now(), data: cur?.data || null, loading: true, error: null });
-  if (ui.page === 'heat') renderHeat();
+  if (ui.page === 'heat') renderHeat(true);
   try {
     const url = `api/payments/stores?method=${encodeURIComponent(method)}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`;
     const r = await fetch(url, { cache: 'no-store' });
@@ -1387,7 +1443,7 @@ async function ensurePayMethodStores(method, from, to) {
   } catch (e) {
     payMethodStoresCache.set(key, { at: Date.now(), data: null, loading: false, error: e?.message || 'Şube detayı alınamadı.' });
   }
-  if (ui.page === 'heat') renderHeat();
+  if (ui.page === 'heat') renderHeat(true);
 }
 
 function renderPayMethodDetailRow(it, from, to) {
@@ -1406,13 +1462,23 @@ function renderPayMethodDetailRow(it, from, to) {
       </div></td></tr>`;
   }
   const d = st.data;
-  const rows = d?.stores || [];
-  if (!rows.length) {
+  const rawRows = d?.stores || [];
+  if (!rawRows.length) {
     return `<tr class="store-detail"><td colspan="7">
       <div class="sd-wrap pd-sub-wrap" style="--c:${it.color}">
         <small class="mut">Bu ödeme tipi için şube verisi bulunamadı.</small>
       </div></td></tr>`;
   }
+  const { k, dir } = paySubSort;
+  const rows = [...rawRows].sort((a, b) => {
+    const x = a[k] ?? '', y = b[k] ?? '';
+    return (typeof x === 'string' ? x.localeCompare(y, 'tr') : (Number(x) - Number(y))) * dir;
+  });
+  const thSort = (col, label, cls = '') => {
+    const active = k === col;
+    const arrow = active ? (dir > 0 ? ' ▲' : ' ▼') : '';
+    return `<th class="pd-sort${cls ? ' ' + cls : ''}${active ? ' on' : ''}" data-sk="${col}" title="Sırala">${label}${arrow}</th>`;
+  };
   const maxAmt = Math.max(...rows.map(x => x.amount), 1);
   const body = rows.map((s, i) => {
     const w = Math.max(s.amount > 0 ? 3 : 0, (s.amount / maxAmt) * 100);
@@ -1437,17 +1503,17 @@ function renderPayMethodDetailRow(it, from, to) {
         <b>${F.esc(it.name)} · Şube Dağılımı</b>
         <span class="sd-sum">${rows.length} şube · toplam <b>${F.money(d.totalAmount)}</b> · ${F.num(d.totalCount)} işlem</span>
       </div>
-      <div class="table-wrap pd-sub-tbl-wrap">
+      <div class="table-wrap pd-sub-tbl-wrap" data-sm="${F.esc(it.name)}">
         <table class="sd-tbl pd-sub-tbl">
           <thead>
             <tr>
               <th class="num">#</th>
-              <th>Şube</th>
-              <th>Bölge</th>
-              <th class="num">Ciro</th>
-              <th class="num">Pay</th>
-              <th class="num">İşlem</th>
-              <th class="num">Ort. İşlem</th>
+              ${thSort('name', 'Şube')}
+              ${thSort('regionName', 'Bölge')}
+              ${thSort('amount', 'Ciro', 'num')}
+              ${thSort('share', 'Pay', 'num')}
+              ${thSort('count', 'İşlem', 'num')}
+              ${thSort('avg', 'Ort. İşlem', 'num')}
               <th class="num"></th>
             </tr>
           </thead>
@@ -1457,9 +1523,21 @@ function renderPayMethodDetailRow(it, from, to) {
     </div></td></tr>`;
 }
 
-function renderHeat() {
+function renderHeat(forceRedraw = false) {
   const box = $('#payDistBody');
   if (!box || !S) return;
+
+  // Şube detayı açıkken canlı ciro akışında en fazla 60 sn'de bir yenile
+  if (!forceRedraw && openPayMethods.size > 0 && box.children.length > 0 && Date.now() - lastPayDistRenderAt < 60000) {
+    return;
+  }
+
+  // Yenileme öncesi açık şube listelerinin kaydırma konumlarını sakla
+  const savedScrolls = new Map();
+  box.querySelectorAll('.pd-sub-tbl-wrap[data-sm]').forEach(el => {
+    savedScrolls.set(el.dataset.sm, el.scrollTop);
+  });
+  lastPayDistRenderAt = Date.now();
 
   const curDay = liveSnap?.day || ymd(now());
   const from = ui.range ? ui.range.from : curDay;
@@ -1694,20 +1772,6 @@ function renderHeat() {
         </div>
         <div class="pd-stack-bar">${stackBar}</div>
         <div class="pd-groups">${groupCards}</div>
-        <div class="pd-exec-foot">
-          <div class="pd-exec-stat">
-            <span>Dijital / Nakit Dışı Pay</span>
-            <b>%${digitalPct.toFixed(1).replace('.', ',')} <small>(${F.moneyShort(digitalAmt)})</small></b>
-          </div>
-          <div class="pd-exec-stat">
-            <span>Nakit Payı</span>
-            <b>%${nakitPct.toFixed(1).replace('.', ',')} <small>(${F.moneyShort(nakitAmt)})</small></b>
-          </div>
-          ${topAvgGrp ? `<div class="pd-exec-stat">
-            <span>En Yüksek Ort. Sepet</span>
-            <b>${F.esc(topAvgGrp.name)} <small>(${F.money2(topAvgVal)})</small></b>
-          </div>` : ''}
-        </div>
       </div>
     </div>
     <div class="card panel pd-table-card">
@@ -1733,15 +1797,23 @@ function renderHeat() {
       </div>
     </div>`;
 
+  // Kaydırma konumlarını geri yükle (liste başına zıplamasın)
+  if (savedScrolls.size) {
+    box.querySelectorAll('.pd-sub-tbl-wrap[data-sm]').forEach(el => {
+      const top = savedScrolls.get(el.dataset.sm);
+      if (top) el.scrollTop = top;
+    });
+  }
+
   const toggleGroup = g => {
     ui.payDistGroup = (g === 'all' || ui.payDistGroup === g) ? 'all' : g;
-    renderHeat();
+    renderHeat(true);
   };
 
   box.querySelector('#pdReset')?.addEventListener('click', () => toggleGroup('all'));
   box.querySelector('#pdSeg')?.addEventListener('click', e => {
     const b = e.target.closest('button[data-g]');
-    if (b) { ui.payDistGroup = b.dataset.g; renderHeat(); }
+    if (b) { ui.payDistGroup = b.dataset.g; renderHeat(true); }
   });
   box.querySelectorAll('.pd-grp-card, .pd-leg-pill, .pd-slice').forEach(el => {
     el.addEventListener('click', () => toggleGroup(el.dataset.g));
@@ -1767,6 +1839,17 @@ function renderHeat() {
     el.addEventListener('mouseleave', () => setCenter(centerLbl, centerVal, centerSub, accentCol));
   });
   box.querySelector('.pd-tbl tbody')?.addEventListener('click', e => {
+    const th = e.target.closest('th.pd-sort');
+    if (th) {
+      e.stopPropagation();
+      const col = th.dataset.sk;
+      if (col) {
+        const isTxt = col === 'name' || col === 'regionName';
+        paySubSort = { k: col, dir: paySubSort.k === col ? -paySubSort.dir : (isTxt ? 1 : -1) };
+        renderHeat(true);
+      }
+      return;
+    }
     const goBtn = e.target.closest('button.pd-go-rc');
     if (goBtn) {
       e.stopPropagation();
@@ -1785,10 +1868,10 @@ function renderHeat() {
     if (!method) return;
     if (openPayMethods.has(method)) {
       openPayMethods.delete(method);
-      renderHeat();
+      renderHeat(true);
     } else {
       openPayMethods.add(method);
-      renderHeat();
+      renderHeat(true);
       ensurePayMethodStores(method, from, to);
     }
   });
